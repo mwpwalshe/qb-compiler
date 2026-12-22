@@ -209,11 +209,19 @@ class EnhancedCompileResult:
 
 @dataclass
 class GateOp:
-    """A single gate operation."""
+    """A single gate operation.
+
+    ``clbit`` is the classical bit a ``"measure"`` writes to. ``None`` means
+    the n-th measurement in the circuit writes to bit n, which is what
+    :meth:`QBCircuit.measure_all` produces. ``condition`` is ``(clbit, value)``:
+    the operation runs only when that classical bit holds that value.
+    """
 
     name: str
     qubits: tuple[int, ...]
     params: tuple[float, ...] = ()
+    clbit: int | None = None
+    condition: tuple[int, float] | None = None
 
     @property
     def is_two_qubit(self) -> bool:
@@ -239,14 +247,24 @@ class QBCircuit:
 
     # ── builder helpers ──────────────────────────────────────────────
 
-    def add(self, name: str, qubits: tuple[int, ...], params: tuple[float, ...] = ()) -> QBCircuit:
+    def add(
+        self,
+        name: str,
+        qubits: tuple[int, ...],
+        params: tuple[float, ...] = (),
+        *,
+        clbit: int | None = None,
+        condition: tuple[int, float] | None = None,
+    ) -> QBCircuit:
         """Append a gate and return *self* for chaining."""
         for q in qubits:
             if q < 0 or q >= self.n_qubits:
                 raise InvalidCircuitError(
                     f"Qubit index {q} out of range for {self.n_qubits}-qubit circuit"
                 )
-        self.ops.append(GateOp(name=name, qubits=qubits, params=params))
+        self.ops.append(
+            GateOp(name=name, qubits=qubits, params=params, clbit=clbit, condition=condition)
+        )
         return self
 
     def h(self, q: int) -> QBCircuit:
@@ -286,6 +304,8 @@ class QBCircuit:
             return 0
         qubit_time: list[int] = [0] * self.n_qubits
         for op in self.ops:
+            if not op.qubits:
+                continue  # global phase and the like occupy no qubit
             layer = max(qubit_time[q] for q in op.qubits) + 1
             for q in op.qubits:
                 qubit_time[q] = layer
@@ -299,7 +319,10 @@ class QBCircuit:
         """Deep copy of the circuit."""
         import copy as _copy
 
-        new = QBCircuit(self.n_qubits, [GateOp(o.name, o.qubits, o.params) for o in self.ops])
+        new = QBCircuit(
+            self.n_qubits,
+            [GateOp(o.name, o.qubits, o.params, o.clbit, o.condition) for o in self.ops],
+        )
         new.metadata = _copy.deepcopy(self.metadata)
         return new
 
@@ -356,6 +379,7 @@ class _GateCancellationPass(BasePass):
                         a.name == b.name
                         and a.qubits == b.qubits
                         and a.params == b.params
+                        and a.condition == b.condition
                         and a.name in self._SELF_INVERSE
                     ):
                         skip_next = True
@@ -387,6 +411,7 @@ class _RotationMergePass(BasePass):
                     j < len(ops)
                     and ops[j].name == op.name
                     and ops[j].qubits == op.qubits
+                    and ops[j].condition == op.condition
                     and ops[j].params
                 ):
                     total_angle += ops[j].params[0]
@@ -394,7 +419,9 @@ class _RotationMergePass(BasePass):
                 # Normalise into (-pi, pi]
                 total_angle = math.remainder(total_angle, 2 * math.pi)
                 if abs(total_angle) > 1e-10:
-                    merged.append(GateOp(op.name, op.qubits, (total_angle,)))
+                    merged.append(
+                        GateOp(op.name, op.qubits, (total_angle,), condition=op.condition)
+                    )
                 i = j
             else:
                 merged.append(op)
@@ -429,6 +456,11 @@ class _BasisTranslationPass(BasePass):
                 new_ops.append(op)
                 continue
             decomposed = self._decompose(op, basis_set)
+            if op.condition is not None:
+                # Every gate the rule emits runs under the original condition.
+                decomposed = [
+                    GateOp(d.name, d.qubits, d.params, d.clbit, op.condition) for d in decomposed
+                ]
             new_ops.extend(decomposed)
 
         circuit.ops = new_ops
@@ -547,32 +579,75 @@ class PassManager:
 # ═══════════════════════════════════════════════════════════════════════
 
 
+def _measurement_clbits(circuit: QBCircuit) -> list[int]:
+    """Classical bit written by each ``"measure"`` op, in circuit order.
+
+    An explicit :attr:`GateOp.clbit` wins; otherwise the n-th measurement
+    writes to bit n.
+    """
+    clbits: list[int] = []
+    for op in circuit.ops:
+        if op.name == "measure":
+            clbits.append(op.clbit if op.clbit is not None else len(clbits))
+    return clbits
+
+
+def _classical_width(circuit: QBCircuit) -> int:
+    """Number of classical bits *circuit* needs."""
+    highest = [c + 1 for c in _measurement_clbits(circuit)]
+    highest += [op.condition[0] + 1 for op in circuit.ops if op.condition is not None]
+    highest.append(int(circuit.metadata.get("n_clbits", 0)))
+    return max(highest)
+
+
 def _to_ir_circuit(circuit: QBCircuit) -> Any:
-    """Convert compiler QBCircuit → ir.circuit.QBCircuit for pass pipeline."""
+    """Convert compiler QBCircuit → ir.circuit.QBCircuit for pass pipeline.
+
+    Measurements and barriers go through as their own operation types, in
+    place, so the mapper remaps them along with the gates around them.
+    """
     from qb_compiler.ir.circuit import QBCircuit as IRCircuit
     from qb_compiler.ir.operations import QBGate
 
-    ir_circ = IRCircuit(n_qubits=circuit.n_qubits, n_clbits=0, name="compiled")
+    ir_circ = IRCircuit(
+        n_qubits=circuit.n_qubits, n_clbits=_classical_width(circuit), name="compiled"
+    )
+    clbits = iter(_measurement_clbits(circuit))
     for op in circuit.ops:
         if op.name == "measure":
-            continue  # skip measurements for pass pipeline
-        ir_circ.add_gate(QBGate(name=op.name, qubits=op.qubits, params=op.params))
+            ir_circ.add_measurement(op.qubits[0], next(clbits))
+        elif op.name == "barrier":
+            ir_circ.add_barrier(op.qubits or None)
+        else:
+            ir_circ.add_gate(
+                QBGate(name=op.name, qubits=op.qubits, params=op.params, condition=op.condition)
+            )
     return ir_circ
 
 
 def _from_ir_circuit(ir_circ: Any, original: QBCircuit) -> QBCircuit:
-    """Convert ir.circuit.QBCircuit → compiler QBCircuit, preserving measurements."""
-    from qb_compiler.ir.operations import QBGate
+    """Convert ir.circuit.QBCircuit → compiler QBCircuit.
+
+    Operations keep the order and the qubits the IR gives them. A measurement
+    keeps its classical bit; it is written out explicitly only when the
+    original circuit named its classical bits.
+    """
+    import copy as _copy
+
+    from qb_compiler.ir.operations import QBBarrier, QBGate, QBMeasure
+
+    explicit = any(op.name == "measure" and op.clbit is not None for op in original.ops)
 
     # The IR circuit may have more qubits (physical) than the original (logical)
     new = QBCircuit(ir_circ.n_qubits)
+    new.metadata = _copy.deepcopy(original.metadata)
     for op in ir_circ.iter_ops():
         if isinstance(op, QBGate):
-            new.add(op.name, op.qubits, op.params)
-    # Re-add measurements from original
-    for op in original.ops:
-        if op.name == "measure":
-            new.add("measure", op.qubits, op.params)
+            new.add(op.name, op.qubits, op.params, condition=op.condition)
+        elif isinstance(op, QBMeasure):
+            new.add("measure", (op.qubit,), clbit=op.clbit if explicit else None)
+        elif isinstance(op, QBBarrier):
+            new.add("barrier", tuple(op.qubits))
     return new
 
 
@@ -927,7 +1002,7 @@ class QBCompiler:
 
             try:
                 circuit = any_to_compiler_circuit(circuit)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 raise InvalidCircuitError(str(exc)) from exc
         if circuit.gate_count == 0:
             raise InvalidCircuitError("Cannot compile an empty circuit")

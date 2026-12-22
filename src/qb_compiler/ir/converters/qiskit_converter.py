@@ -58,17 +58,36 @@ def from_qiskit(qc: QuantumCircuit) -> QBCircuit:
             circ.add_measurement(qubits[0], clbits[0])
         elif isinstance(op, Barrier):
             circ.add_barrier(qubits)
+        elif op.name == "if_else":
+            # Qiskit 2.x writes a conditional gate as an if block.
+            condition = _single_bit_condition(op.condition, clbit_map)
+            true_body, false_body = op.params[0], op.params[1]
+            if false_body is not None:
+                raise ValueError(
+                    "Unsupported classical condition: an if block with an else branch "
+                    "cannot be represented"
+                )
+            inner_qubits = {bit: qubits[i] for i, bit in enumerate(true_body.qubits)}
+            for inner in true_body.data:
+                inner_op = inner.operation
+                if inner.clbits or not hasattr(inner_op, "to_matrix") or inner_op.name == "if_else":
+                    raise ValueError(
+                        f"Unsupported classical condition: '{inner_op.name}' inside an if "
+                        "block cannot be represented; only plain gates can"
+                    )
+                circ.add_gate(
+                    QBGate(
+                        name=inner_op.name.lower(),
+                        qubits=tuple(inner_qubits[q] for q in inner.qubits),
+                        params=tuple(float(p) for p in inner_op.params),
+                        condition=condition,
+                    )
+                )
         else:
-            # Extract condition if present
+            # Qiskit 1.x carries the condition on the operation itself.
             condition = None
-            if hasattr(op, "condition") and op.condition is not None:
-                cond_clbit, cond_val = op.condition
-                if hasattr(cond_clbit, "__iter__"):
-                    # ClassicalRegister: use first bit index
-                    cond_idx = clbit_map.get(next(iter(cond_clbit)), 0)
-                else:
-                    cond_idx = clbit_map.get(cond_clbit, 0)
-                condition = (cond_idx, float(cond_val))
+            if getattr(op, "condition", None) is not None:
+                condition = _single_bit_condition(op.condition, clbit_map)
 
             params = tuple(float(p) for p in op.params) if op.params else ()
             gate = QBGate(
@@ -82,6 +101,25 @@ def from_qiskit(qc: QuantumCircuit) -> QBCircuit:
     return circ
 
 
+def _single_bit_condition(condition: Any, clbit_map: dict[Any, int]) -> tuple[int, float]:
+    """Reduce a Qiskit condition to ``(clbit index, value)`` or refuse it.
+
+    The IR holds a condition on one classical bit. A register of one bit is
+    that bit; a wider register compared to a value, or a classical
+    expression, has no equivalent and raises ``ValueError``.
+    """
+    target, value = condition if isinstance(condition, tuple) else (None, None)
+    if target is not None and target in clbit_map:
+        return (clbit_map[target], float(value))
+    bits = list(target) if target is not None and hasattr(target, "__iter__") else []
+    if len(bits) == 1 and bits[0] in clbit_map:
+        return (clbit_map[bits[0]], float(value))
+    raise ValueError(
+        "Unsupported classical condition: only a condition on a single classical bit can be "
+        "represented, not a multi-bit register or a classical expression"
+    )
+
+
 def compiler_circuit_to_ir(circuit: Any) -> QBCircuit:
     """Convert the public :class:`qb_compiler.QBCircuit` into the compiler IR.
 
@@ -91,22 +129,28 @@ def compiler_circuit_to_ir(circuit: Any) -> QBCircuit:
     operation type. Converting into the IR lets both types share one Qiskit conversion instead
     of maintaining two gate tables that can drift apart.
 
-    Measurements map onto clbits in the order encountered, which matches what
-    ``QBCircuit.measure_all()`` produces.
+    A measurement writes to its ``GateOp.clbit`` when one is set, and otherwise to the next
+    classical bit in the order encountered, which matches what ``QBCircuit.measure_all()``
+    produces.
     """
-    measure_qubits = [op.qubits[0] for op in circuit.ops if op.name == "measure"]
-    ir = QBCircuit(circuit.n_qubits, n_clbits=len(measure_qubits), name="")
+    from qb_compiler.compiler import _classical_width, _measurement_clbits
 
-    next_clbit = 0
+    ir = QBCircuit(circuit.n_qubits, n_clbits=_classical_width(circuit), name="")
+
+    clbits = iter(_measurement_clbits(circuit))
     for op in circuit.ops:
         if op.name == "measure":
-            ir.add_measurement(op.qubits[0], next_clbit)
-            next_clbit += 1
+            ir.add_measurement(op.qubits[0], next(clbits))
         elif op.name == "barrier":
             ir.add_barrier(op.qubits or None)
         else:
             ir.add_gate(
-                QBGate(name=op.name.lower(), qubits=tuple(op.qubits), params=tuple(op.params))
+                QBGate(
+                    name=op.name.lower(),
+                    qubits=tuple(op.qubits),
+                    params=tuple(op.params),
+                    condition=op.condition,
+                )
             )
     return ir
 
@@ -115,19 +159,35 @@ def ir_to_compiler_circuit(circuit: QBCircuit) -> Any:
     """Convert the compiler IR into the public :class:`qb_compiler.QBCircuit`.
 
     The inverse of :func:`compiler_circuit_to_ir`. Measurements collapse back onto a gate named
-    ``"measure"``, since the public type carries no separate classical register.
+    ``"measure"``. The classical bit is written onto it only when the mapping is not simply
+    "n-th measurement writes bit n", and the register width is kept in ``metadata["n_clbits"]``
+    when it is wider than the measurements alone imply.
     """
     from qb_compiler.compiler import GateOp
     from qb_compiler.compiler import QBCircuit as CompilerCircuit
 
+    measured = [op.clbit for op in circuit.iter_ops() if isinstance(op, QBMeasure)]
+    explicit = measured != list(range(len(measured)))
+
     out = CompilerCircuit(circuit.n_qubits)
     for op in circuit.iter_ops():
         if isinstance(op, QBMeasure):
-            out.ops.append(GateOp(name="measure", qubits=(op.qubit,)))
+            out.ops.append(
+                GateOp(name="measure", qubits=(op.qubit,), clbit=op.clbit if explicit else None)
+            )
         elif isinstance(op, QBBarrier):
             out.ops.append(GateOp(name="barrier", qubits=tuple(op.qubits)))
         elif isinstance(op, QBGate):
-            out.ops.append(GateOp(name=op.name, qubits=tuple(op.qubits), params=tuple(op.params)))
+            out.ops.append(
+                GateOp(
+                    name=op.name,
+                    qubits=tuple(op.qubits),
+                    params=tuple(op.params),
+                    condition=op.condition,
+                )
+            )
+    if circuit.n_clbits > len(measured):
+        out.metadata["n_clbits"] = circuit.n_clbits
     return out
 
 
@@ -269,12 +329,21 @@ def to_qiskit(circuit: QBCircuit) -> QuantumCircuit:
                 except TypeError:
                     # Some gates need specific arg handling
                     gate_inst = gate_cls(*op.params)
-                qc.append(gate_inst, list(op.qubits))
             else:
                 # Fallback: use a generic unitary placeholder via append
                 from qiskit.circuit import Gate as QiskitGate
 
-                generic = QiskitGate(op.name, len(op.qubits), list(op.params))
-                qc.append(generic, list(op.qubits))
+                gate_inst = QiskitGate(op.name, len(op.qubits), list(op.params))
+
+            if op.condition is None:
+                qc.append(gate_inst, list(op.qubits))
+            else:
+                clbit, value = op.condition
+                if value not in (0, 1):
+                    raise ValueError(
+                        f"Condition value {value!r} on classical bit {clbit} is not 0 or 1"
+                    )
+                with qc.if_test((qc.clbits[clbit], int(value))):
+                    qc.append(gate_inst, list(op.qubits))
 
     return qc

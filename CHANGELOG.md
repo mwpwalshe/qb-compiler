@@ -7,13 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## 0.14.1 - unreleased
 
-Five rewrite rules produced a circuit that was not the circuit they were given. Four were reported
-by ArthurShy in #41 and #42; the fifth is the same fault in the default compile path, found while
-checking those. If you compiled for `rigetti_ankaa`, or used `GateDecompositionPass` or
-`QBGateCancellation` directly, recompile.
+A correctness release. Five rewrite rules produced a circuit that was not the circuit they were
+given: four were reported by ArthurShy in #41 and #42, the fifth is the same fault in the default
+compile path, found while checking those. A review of the rest of the compile path that followed
+found that compiling for a backend left measurements on the wrong qubits. If you compiled a
+circuit with measurements for any backend, compiled for `rigetti_ankaa`, or used
+`GateDecompositionPass` or `QBGateCancellation` directly, recompile.
 
 ```
 FIXED
+- measured qubits    QBCompiler.compile with a backend moved the gates to the
+                     physical qubits it chose and left the measurements on
+                     the original ones. on ibm_fez a two qubit circuit ran on
+                     143 and 144 and measured 0 and 1. measurements now go
+                     through the mapper with the gates around them.
+- measurement order  the same path moved every measurement to the end of the
+                     circuit, so measure then reset became reset then
+                     measure. measurements now stay where they were.
+- classical bits     a Qiskit circuit measuring q0 into c1 and q1 into c0 came
+                     back measuring into c0 and c1, and a register wider than
+                     the measurements was narrowed. the mapping and the width
+                     are now kept through compile and through conversion.
+- conditions         a gate under a classical condition came out of compile,
+                     and out of to_qiskit, with no condition. the condition
+                     is now kept, written to Qiskit as an if block and read
+                     back from one. a condition on a register wider than one
+                     bit, or an if block with an else branch or anything but
+                     plain gates inside, is refused with InvalidCircuitError
+                     and not guessed at.
+- global phase       a Qiskit circuit holding a global phase gate, or a
+                     barrier naming no qubits, raised ValueError in depth.
+- barrier placement  a barrier reached the layout search as a two qubit gate
+                     and could take the best edge from the real gate.
 - rigetti compile    QBCompiler on an rx, rz, cz basis rewrote H as
                      rz(pi) rx(pi/2), which is not H. CX goes to CZ through
                      that same H, so it was wrong too. H is now
@@ -40,6 +65,9 @@ FIXED
                      fixed pass. passmanager() has a separate open fault in
                      how it sets the layout, not fixed here.
 CHANGED
+- GateOp             two optional fields, clbit and condition, both None by
+                     default. existing three argument construction and
+                     measure_all() behave as before.
 - swap, ccx on ecr   GateDecompositionPass refused SWAP and Toffoli on an
                      ecr basis. they now go through the corrected CX rule.
 - cancellation docs  the QBGateCancellation docstring said it merged rotation
