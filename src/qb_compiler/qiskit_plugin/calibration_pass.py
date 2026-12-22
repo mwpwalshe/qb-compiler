@@ -32,8 +32,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_SELF_INVERSE = frozenset({"cx", "cz", "h", "x", "y", "z", "swap"})
-
 
 class QBCalibrationPass(TransformationPass):
     """Calibration-aware transformation pass for Qiskit pipelines.
@@ -160,33 +158,12 @@ def _score_qubits_from_target(target: Any) -> dict[int, float]:
 
 
 def _cancel_self_inverse(dag: DAGCircuit) -> DAGCircuit:
-    """Cancel adjacent self-inverse gate pairs in the DAG."""
-    for _ in range(3):
-        cancelled = False
-        nodes_to_remove: list[Any] = []
-        removed_ids: set[int] = set()
+    """Cancel adjacent self-inverse gate pairs in the DAG.
 
-        for node in dag.op_nodes():
-            if id(node) in removed_ids:
-                continue
-            if node.op.name not in _SELF_INVERSE:
-                continue
-            for successor in dag.successors(node):
-                if not hasattr(successor, "op"):
-                    continue
-                if id(successor) in removed_ids:
-                    continue
-                if successor.op.name == node.op.name and successor.qargs == node.qargs:
-                    nodes_to_remove.extend([node, successor])
-                    removed_ids.add(id(node))
-                    removed_ids.add(id(successor))
-                    cancelled = True
-                    break
+    Delegates to :class:`QBGateCancellation` so there is one implementation:
+    a pair is removed only when the second gate directly follows the first on
+    every qubit it touches.
+    """
+    from qb_compiler.qiskit_plugin.transformation_passes import QBGateCancellation
 
-        for n in nodes_to_remove:
-            dag.remove_op_node(n)
-
-        if not cancelled:
-            break
-
-    return dag
+    return QBGateCancellation(max_iterations=3).run(dag)

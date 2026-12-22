@@ -34,6 +34,11 @@ FIXED
                      to H(1). a pair is now removed only when the second gate
                      directly follows the first on every qubit it touches.
                      (#42)
+- passmanager()      QBCalibrationPass, which qb_compiler.passmanager() adds
+                     for a backend or target, carried its own copy of that
+                     cancellation logic with both faults. it now calls the
+                     fixed pass. passmanager() has a separate open fault in
+                     how it sets the layout, not fixed here.
 CHANGED
 - swap, ccx on ecr   GateDecompositionPass refused SWAP and Toffoli on an
                      ecr basis. they now go through the corrected CX rule.

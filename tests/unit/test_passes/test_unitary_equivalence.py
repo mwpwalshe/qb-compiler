@@ -264,3 +264,25 @@ def test_cancellation_preserves_unitary_on_random_circuits(seed: int) -> None:
 
     assert _equiv(out, qc)
     assert out.size() <= qc.size()
+
+
+# ── QBCalibrationPass carried its own copy of the cancellation logic ────
+
+
+def test_calibration_pass_cancellation_matches_the_fixed_pass() -> None:
+    """The copy inside QBCalibrationPass had both #42 faults; it now delegates."""
+    from qb_compiler.qiskit_plugin.calibration_pass import _cancel_self_inverse
+
+    separated = QuantumCircuit(2)
+    separated.cx(0, 1)
+    separated.h(1)
+    separated.cx(0, 1)
+    out = dag_to_circuit(_cancel_self_inverse(circuit_to_dag(separated)))
+    assert dict(out.count_ops()) == {"cx": 2, "h": 1}
+    assert _equiv(out, separated)
+
+    odd_run = QuantumCircuit(1)
+    for _ in range(3):
+        odd_run.h(0)
+    out = dag_to_circuit(_cancel_self_inverse(circuit_to_dag(odd_run)))
+    assert dict(out.count_ops()) == {"h": 1}
