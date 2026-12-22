@@ -159,9 +159,14 @@ FIXED
                      put it. on a device with two good qubits and three bad
                      ones it chose the bad ones at every optimisation level.
                      the layout stage is now replaced with one built around
-                     the calibration layout, and Qiskit's post-routing
-                     re-layout is off when it is in use. the hardware table
-                     in the README was produced with the mapper and
+                     the calibration layout. when the circuit can be placed
+                     on coupled qubits, the calibration picks where, and
+                     Qiskit's post-routing re-layout is skipped. when it
+                     cannot, as with a QFT where every qubit meets every
+                     other, Qiskit's own layout stage runs unchanged; the
+                     best qubits one by one are scattered over the device
+                     and cost more in SWAPs than they save. the hardware
+                     table in the README was produced with the mapper and
                      transpile(initial_layout=...), not with qb_transpile,
                      and does not rest on this.
 - passmanager()      passmanager(backend), passmanager(target) and
@@ -285,8 +290,9 @@ ADDED
 - n_excluded_ideal_sim  accuracy_summary reports it whether or not any
                      record was counted; before, only when none was.
 - calibration_layout_stage  builds a complete Qiskit layout stage around a
-                     pass that sets a layout: the pass, a trivial layout if
-                     it set none, ancilla allocation and layout application.
+                     pass that sets a layout: the pass, then ancilla
+                     allocation and layout application if it placed the
+                     circuit, or a fallback stage if it did not.
                      qb_transpile, QBPassManager, passmanager() and the
                      registered plugin all use it.
 - equivalence tests  every rewrite rule in these three passes is compared to

@@ -335,9 +335,10 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
         pm = generate_preset_pass_manager(
             optimization_level=optimization_level,
             target=target,
-            layout_method="trivial",  # the stage is replaced below
         )
-        pm.layout = calibration_layout_stage(QBCalibrationPass(backend=backend), target)
+        pm.layout = calibration_layout_stage(
+            QBCalibrationPass(backend=backend), target, fallback=pm.layout
+        )
         return pm
 
     if hasattr(backend, "num_qubits") and hasattr(backend, "operation_names"):
@@ -346,9 +347,10 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
         pm = generate_preset_pass_manager(
             optimization_level=optimization_level,
             target=target,
-            layout_method="trivial",  # the stage is replaced below
         )
-        pm.layout = calibration_layout_stage(QBCalibrationPass(target=target), target)
+        pm.layout = calibration_layout_stage(
+            QBCalibrationPass(target=target), target, fallback=pm.layout
+        )
         return pm
 
     # Fallback: no backend

@@ -620,17 +620,24 @@ def _choose_physical_qubits(
     coupling: Iterable[Any],
     edge_err: dict[tuple[int, int], float],
 ) -> tuple[list[int], bool]:
-    """Physical qubit for each virtual qubit of *dag*, and whether it was embedded.
+    """Physical qubit for each virtual qubit of *dag*, and whether it needs no SWAPs.
 
     Uses :func:`_best_embedding` when the circuit's interaction graph fits on
     the device. Otherwise takes the best-scoring qubits without regard to
     which of them are coupled, staying inside one connected piece of the
     device when it is big enough: a qubit with no couplers cannot be routed
     to. The caller checks that *scores* covers the circuit.
+
+    The flag is ``True`` when the placement can run as it stands: an
+    embedding, or any placement of a circuit with no two-qubit gates. It is
+    ``False`` for best-scoring qubits chosen one by one for a circuit that
+    does have two-qubit gates. Those are scattered over the device, so the
+    layout passes do not use them.
     """
     n_virtual = dag.num_qubits()
     coupling = list(coupling)
-    embedded = _best_embedding(n_virtual, _two_qubit_interactions(dag), coupling, scores, edge_err)
+    interactions = _two_qubit_interactions(dag)
+    embedded = _best_embedding(n_virtual, interactions, coupling, scores, edge_err)
     if embedded is not None:
         return embedded, True
 
@@ -638,7 +645,7 @@ def _choose_physical_qubits(
     connected = _largest_connected_component(coupling)
     if len(connected) >= n_virtual:
         ranked = [(qid, score) for qid, score in ranked if qid in connected]
-    return [qid for qid, _ in ranked[:n_virtual]], False
+    return [qid for qid, _ in ranked[:n_virtual]], not interactions
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -646,7 +653,26 @@ def _choose_physical_qubits(
 # ═══════════════════════════════════════════════════════════════════════
 
 
-def calibration_layout_stage(layout_pass: Any, coupling_map: Any) -> Any:
+# Set by the calibration layout passes when they placed the circuit.
+_PLACED_KEY = "qb_calibration_layout_placed"
+
+
+def _record_calibration_layout(property_set: Any, layout: Any) -> None:
+    """Record a layout the calibration search placed without needing SWAPs.
+
+    Besides the layout itself this marks the search as having found a full
+    embedding, in the form Qiskit's preset stages read: they then skip their
+    own post-routing re-layout, which would otherwise move the circuit off
+    the qubits the calibration chose.
+    """
+    from qiskit.transpiler.passes.layout.vf2_layout import VF2LayoutStopReason
+
+    property_set["layout"] = layout
+    property_set[_PLACED_KEY] = True
+    property_set["VF2Layout_stop_reason"] = VF2LayoutStopReason.SOLUTION_FOUND
+
+
+def calibration_layout_stage(layout_pass: Any, coupling_map: Any, fallback: Any = None) -> Any:
     """Build a complete Qiskit layout stage around *layout_pass*.
 
     A layout stage has to do more than choose qubits: it must also widen the
@@ -656,12 +682,16 @@ def calibration_layout_stage(layout_pass: Any, coupling_map: Any) -> Any:
     work either, because the circuit has already been rewritten. So the whole
     stage is replaced. In order:
 
-    1. *layout_pass* sets ``property_set["layout"]``.
-    2. :class:`~qiskit.transpiler.passes.TrivialLayout`, only when the pass
-       above set nothing (calibration missing or too small for the circuit).
-    3. :class:`~qiskit.transpiler.passes.FullAncillaAllocation`,
+    1. *layout_pass* looks for a placement of the circuit on coupled qubits.
+    2. If it found one:
+       :class:`~qiskit.transpiler.passes.FullAncillaAllocation`,
        :class:`~qiskit.transpiler.passes.EnlargeWithAncilla` and
        :class:`~qiskit.transpiler.passes.ApplyLayout`.
+    3. If it did not, because the circuit cannot be placed without SWAPs or
+       the calibration does not cover it, *fallback* runs in its place. Pass
+       the layout stage of the preset pass manager being modified, so such
+       a circuit is laid out exactly as Qiskit would lay it out. With no
+       *fallback* a trivial layout is used.
 
     *coupling_map* is a ``CouplingMap`` or a ``Target``.
     """
@@ -674,16 +704,25 @@ def calibration_layout_stage(layout_pass: Any, coupling_map: Any) -> Any:
         TrivialLayout,
     )
 
-    def _no_layout_set(property_set: Any) -> bool:
-        return property_set["layout"] is None
+    def _placed(property_set: Any) -> bool:
+        return bool(property_set[_PLACED_KEY])
+
+    def _not_placed(property_set: Any) -> bool:
+        return not property_set[_PLACED_KEY]
+
+    def embed() -> list[Any]:
+        return [FullAncillaAllocation(coupling_map), EnlargeWithAncilla(), ApplyLayout()]
+
+    if fallback is not None:
+        fallback_tasks: Any = fallback.to_flow_controller()
+    else:
+        fallback_tasks = [TrivialLayout(coupling_map), *embed()]
 
     return QiskitPM(
         [
             layout_pass,
-            ConditionalController([TrivialLayout(coupling_map)], condition=_no_layout_set),
-            FullAncillaAllocation(coupling_map),
-            EnlargeWithAncilla(),
-            ApplyLayout(),
+            ConditionalController(embed(), condition=_placed),
+            ConditionalController(fallback_tasks, condition=_not_placed),
         ]
     )
 
@@ -769,21 +808,19 @@ class QBCalibrationLayout(AnalysisPass):
         coupling = self._cal_data.get("coupling_map") or []
         edge_err = _edge_errors(self._cal_data.get("gate_properties", []))
         layout_phys, embedded = _choose_physical_qubits(dag, self._scores, coupling, edge_err)
-        if embedded:
+        if not embedded:
+            # The best qubits one by one are scattered over the device, and
+            # bringing them together costs far more in SWAPs than their
+            # calibration saves. Set nothing and let the stage fall back.
             logger.info(
-                "QBCalibrationLayout: VF2 calibration-aware layout: %s",
-                layout_phys,
+                "QBCalibrationLayout: the circuit cannot be placed on coupled qubits "
+                "without SWAPs; leaving the layout to the fallback"
             )
-        else:
-            logger.info(
-                "QBCalibrationLayout: VF2 didn't find an isomorphism: falling "
-                "back to topology-blind top-%d. Layout: %s",
-                n_virtual,
-                layout_phys,
-            )
+            return
+        logger.info("QBCalibrationLayout: VF2 calibration-aware layout: %s", layout_phys)
 
         layout_dict = {v_qubit: layout_phys[v_idx] for v_idx, v_qubit in enumerate(dag.qubits)}
-        self.property_set["layout"] = Layout(layout_dict)
+        _record_calibration_layout(self.property_set, Layout(layout_dict))
 
     def _vf2_calibration_aware(self, dag: Any, n_virtual: int) -> list[int] | None:
         """VF2-based connectivity-aware layout selection. Returns None on failure."""
@@ -848,7 +885,12 @@ class QBCalibrationLayoutPlugin:
         import os
 
         from qiskit.transpiler import PassManager as QiskitPM
-        from qiskit.transpiler.passes import TrivialLayout
+        from qiskit.transpiler.passes import (
+            ApplyLayout,
+            EnlargeWithAncilla,
+            FullAncillaAllocation,
+            TrivialLayout,
+        )
 
         coupling_map = pass_manager_config.coupling_map
         cal_path = os.environ.get("QB_CALIBRATION_PATH")
@@ -863,6 +905,16 @@ class QBCalibrationLayoutPlugin:
 
         if coupling_map is None:
             return QiskitPM([layout_pass])
+        if not cal_path:
+            # No calibration: the trivial layout above, then the usual embedding.
+            return QiskitPM(
+                [
+                    layout_pass,
+                    FullAncillaAllocation(coupling_map),
+                    EnlargeWithAncilla(),
+                    ApplyLayout(),
+                ]
+            )
         return calibration_layout_stage(layout_pass, coupling_map)
 
 
@@ -994,11 +1046,7 @@ def qb_transpile(
         coupling_map = CouplingMap(couplinglist=edges)
 
     use_calibration_layout = cal_dict is not None and coupling_map is not None
-    # Naming a layout method tells Qiskit the layout is chosen on purpose, so
-    # it does not add its own post-routing re-layout, which would move the
-    # circuit off the qubits the calibration picked. The stage itself is
-    # replaced below.
-    preset_kwargs: dict[str, Any] = {"layout_method": "trivial"} if use_calibration_layout else {}
+    preset_kwargs: dict[str, Any] = {}
 
     try:
         pm = generate_preset_pass_manager(
@@ -1013,7 +1061,9 @@ def qb_transpile(
         # calibration_layout_stage for why seeding or appending does not work.
         if use_calibration_layout:
             assert cal_dict is not None
-            pm.layout = calibration_layout_stage(QBCalibrationLayout(cal_dict), coupling_map)
+            pm.layout = calibration_layout_stage(
+                QBCalibrationLayout(cal_dict), coupling_map, fallback=pm.layout
+            )
 
         def _score(tc: QuantumCircuit) -> tuple[float, dict[str, Any]]:
             two_q = sum(
@@ -1061,7 +1111,7 @@ def qb_transpile(
             if use_calibration_layout:
                 assert cal_dict is not None
                 pm_seed.layout = calibration_layout_stage(
-                    QBCalibrationLayout(cal_dict), coupling_map
+                    QBCalibrationLayout(cal_dict), coupling_map, fallback=pm_seed.layout
                 )
             tc = pm_seed.run(circuit)
             score, entry = _score(tc)

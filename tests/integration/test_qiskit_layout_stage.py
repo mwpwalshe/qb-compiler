@@ -174,3 +174,69 @@ def test_passmanager_output_respects_the_coupling_map(level: int) -> None:
         if len(inst.qubits) == 2:
             pair = tuple(out.find_bit(q).index for q in inst.qubits)
             assert pair in edges or pair[::-1] in edges
+
+
+# ── a circuit that cannot be placed without SWAPs ───────────────────────
+
+
+def _all_to_all(n: int = 5) -> QuantumCircuit:
+    qc = QuantumCircuit(n)
+    for a in range(n):
+        qc.h(a)
+        for b in range(a + 1, n):
+            qc.cx(a, b)
+    return qc
+
+
+def _long_line_calibration(n: int = 30) -> dict:
+    """A line whose best qubits are far apart: 0, 7, 14, 21 and 28."""
+    edges = [[i, i + 1] for i in range(n - 1)] + [[i + 1, i] for i in range(n - 1)]
+    return {
+        "coupling_map": edges,
+        "qubit_properties": [
+            {"qubit": q, "T1": 100, "T2": 100, "readout_error": 0.001 if q % 7 == 0 else 0.05}
+            for q in range(n)
+        ],
+        "gate_properties": [
+            {"gate": "cx", "qubits": edge, "parameters": {"gate_error": 0.01}} for edge in edges
+        ],
+    }
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_an_unplaceable_circuit_is_laid_out_as_qiskit_would(level: int) -> None:
+    """Every qubit of this circuit talks to every other, so it fits nowhere on a line.
+
+    The calibration layout used to answer with the best qubits one by one,
+    which here are seven apart, and the router then paid for the distance.
+    It now sets nothing, and Qiskit's own layout stage runs in its place.
+    """
+    from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+
+    from qb_compiler.qiskit_plugin.transpiler_plugin import (
+        QBCalibrationLayout,
+        calibration_layout_stage,
+    )
+
+    cal = _long_line_calibration()
+    coupling = CouplingMap(cal["coupling_map"])
+
+    def preset():  # type: ignore[no-untyped-def]
+        return generate_preset_pass_manager(
+            optimization_level=level, basis_gates=BASIS, coupling_map=coupling, seed_transpiler=11
+        )
+
+    plain = preset().run(_all_to_all())
+    ours = preset()
+    ours.layout = calibration_layout_stage(QBCalibrationLayout(cal), coupling, fallback=ours.layout)
+
+    assert ours.run(_all_to_all()) == plain
+
+
+def test_qb_transpile_does_not_scatter_an_unplaceable_circuit() -> None:
+    cal = _long_line_calibration()
+
+    out = qb_transpile(_all_to_all(), calibration_data=cal, optimization_level=1)
+
+    used = sorted({out.find_bit(q).index for inst in out.data for q in inst.qubits})
+    assert used[-1] - used[0] < 10, f"circuit spread over qubits {used}"

@@ -27,7 +27,10 @@ from typing import TYPE_CHECKING, Any
 from qiskit.transpiler.basepasses import TransformationPass
 from qiskit.transpiler.layout import Layout
 
-from qb_compiler.qiskit_plugin.transpiler_plugin import _choose_physical_qubits
+from qb_compiler.qiskit_plugin.transpiler_plugin import (
+    _choose_physical_qubits,
+    _record_calibration_layout,
+)
 
 if TYPE_CHECKING:
     from qiskit.dagcircuit import DAGCircuit
@@ -98,18 +101,25 @@ class QBCalibrationPass(TransformationPass):
         if self._qubit_scores:
             n_virtual = dag.num_qubits()
             if len(self._qubit_scores) >= n_virtual:
-                best_physical, _ = _choose_physical_qubits(
+                best_physical, embedded = _choose_physical_qubits(
                     dag, self._qubit_scores, self._coupling, self._edge_err
                 )
-                layout_dict = {}
-                for v_idx, v_qubit in enumerate(dag.qubits):
-                    layout_dict[v_qubit] = best_physical[v_idx]
-                self.property_set["layout"] = Layout(layout_dict)
-                logger.info(
-                    "QBCalibrationPass: mapped %d qubits to physical %s",
-                    n_virtual,
-                    best_physical,
-                )
+                if embedded:
+                    layout_dict = {}
+                    for v_idx, v_qubit in enumerate(dag.qubits):
+                        layout_dict[v_qubit] = best_physical[v_idx]
+                    _record_calibration_layout(self.property_set, Layout(layout_dict))
+                    logger.info(
+                        "QBCalibrationPass: mapped %d qubits to physical %s",
+                        n_virtual,
+                        best_physical,
+                    )
+                else:
+                    # Scattered best qubits cost more in SWAPs than they save.
+                    logger.info(
+                        "QBCalibrationPass: the circuit cannot be placed on coupled "
+                        "qubits without SWAPs; no layout set"
+                    )
 
         # --- Step 2: gate cancellation ------------------------------------
         dag = _cancel_self_inverse(dag)

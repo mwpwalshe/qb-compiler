@@ -90,13 +90,10 @@ class QBPassManager:
         use_calibration_layout = (
             self._cal_dict is not None and self._opt_level >= 2 and self._coupling_map is not None
         )
-        # Naming a layout method stops Qiskit adding its own post-routing
-        # re-layout, which would move the circuit off the calibrated qubits.
         pm = generate_preset_pass_manager(
             optimization_level=self._opt_level,
             basis_gates=self._basis_gates,
             coupling_map=self._coupling_map,
-            **({"layout_method": "trivial"} if use_calibration_layout else {}),
         )
 
         # The layout stage is replaced, not appended to: by the time an
@@ -105,7 +102,7 @@ class QBPassManager:
         if use_calibration_layout:
             assert self._cal_dict is not None
             pm.layout = calibration_layout_stage(
-                QBCalibrationLayout(self._cal_dict), self._coupling_map
+                QBCalibrationLayout(self._cal_dict), self._coupling_map, fallback=pm.layout
             )
             logger.info(
                 "QBPassManager: calibration-aware layout stage at level %d",
