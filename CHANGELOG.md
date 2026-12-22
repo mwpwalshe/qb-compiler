@@ -5,6 +5,49 @@ All notable changes to [qb-compiler](https://qubitboost.io/compiler), the open-s
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.14.1 - unreleased
+
+Five rewrite rules produced a circuit that was not the circuit they were given. Four were reported
+by ArthurShy in #41 and #42; the fifth is the same fault in the default compile path, found while
+checking those. If you compiled for `rigetti_ankaa`, or used `GateDecompositionPass` or
+`QBGateCancellation` directly, recompile.
+
+```
+FIXED
+- rigetti compile    QBCompiler on an rx, rz, cz basis rewrote H as
+                     rz(pi) rx(pi/2), which is not H. CX goes to CZ through
+                     that same H, so it was wrong too. H is now
+                     rz(pi/2) rx(pi/2) rz(pi/2). this is the default path for
+                     rigetti_ankaa. the IBM path used the right rule and is
+                     unchanged.
+- H on sx, rz        GateDecompositionPass emitted rz(pi) sx rz(pi), which is
+                     SX-dagger. now rz(pi/2) sx rz(pi/2). (#41)
+- CX on ecr          GateDecompositionPass emitted rz, ecr, sx, which is not
+                     CX. now x on the control, sx on the target, ecr,
+                     rz(pi/2) on the control, with x written as two sx when
+                     the basis has no x. a basis with ecr but without sx and
+                     rz is refused, not guessed at. (#41)
+- H-H-H crash        QBGateCancellation raised DAGCircuitError on an odd run
+                     of a self-inverse gate. an odd run now leaves one gate.
+                     (#42)
+- CX across a gate   QBGateCancellation cancelled CX(0,1) H(1) CX(0,1) down
+                     to H(1). a pair is now removed only when the second gate
+                     directly follows the first on every qubit it touches.
+                     (#42)
+CHANGED
+- swap, ccx on ecr   GateDecompositionPass refused SWAP and Toffoli on an
+                     ecr basis. they now go through the corrected CX rule.
+- cancellation docs  the QBGateCancellation docstring said it merged rotation
+                     gates. it never did and now says so.
+ADDED
+- equivalence tests  every rewrite rule in these three passes is compared to
+                     the gate it replaces as an operator, up to global phase,
+                     plus 40 random circuits through the cancellation pass.
+                     the earlier tests checked gate names and counts, which
+                     is how a wrong angle passed. 36 of the new tests fail on
+                     0.14.0.
+```
+
 ## 0.14.0 - 2026-11-08
 
 0.13.3 below was prepared and not published on its own. Everything in it ships in 0.14.0.

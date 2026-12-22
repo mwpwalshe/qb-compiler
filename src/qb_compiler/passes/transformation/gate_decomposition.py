@@ -33,14 +33,18 @@ class GateDecompositionPass(TransformationPass):
     # ── decomposition rules ────────────────────────────────────────────
 
     def _decompose_h(self, qubits: tuple[int, ...]) -> list[QBGate]:
-        """H -> rz(pi) sx rz(pi)  [IBM-style] or rx(pi/2) rz(pi/2) rx(pi/2) [Rigetti]."""
+        """H -> rz(pi/2) sx rz(pi/2)  [IBM-style] or rx(pi/2) rz(pi/2) rx(pi/2) [Rigetti].
+
+        Both are equal to H up to a global phase.
+        """
         q = qubits[0]
         if "sx" in self._target_basis and "rz" in self._target_basis:
-            # IBM decomposition: H = Rz(pi) . SX . Rz(pi)
+            # IBM decomposition: H = Rz(pi/2) . SX . Rz(pi/2), up to global phase.
+            # The angle is pi/2, not pi: Rz(pi) . SX . Rz(pi) is SX-dagger.
             return [
-                QBGate(name="rz", qubits=(q,), params=(math.pi,)),
+                QBGate(name="rz", qubits=(q,), params=(math.pi / 2,)),
                 QBGate(name="sx", qubits=(q,), params=()),
-                QBGate(name="rz", qubits=(q,), params=(math.pi,)),
+                QBGate(name="rz", qubits=(q,), params=(math.pi / 2,)),
             ]
         elif "rx" in self._target_basis and "rz" in self._target_basis:
             # Rigetti decomposition: H = Rx(pi/2) . Rz(pi/2) . Rx(pi/2)
@@ -54,27 +58,49 @@ class GateDecompositionPass(TransformationPass):
         )
 
     def _decompose_cx(self, qubits: tuple[int, ...]) -> list[QBGate]:
-        """CX -> ECR + single-qubit gates (for ECR-native backends)."""
-        if "ecr" in self._target_basis:
+        """CX -> ECR + single-qubit gates (for ECR-native backends).
+
+        In circuit order: x on control, sx on target, ecr(control, target),
+        rz(pi/2) on control. Equal to CX up to a global phase.
+        """
+        basis = self._target_basis
+        if "ecr" in basis and "sx" in basis and "rz" in basis:
             ctrl, tgt = qubits
-            # CX = (I x Rz(-pi/2)) . ECR . (SX x I)
-            # Simplified: rz on target, ecr, sx on control
+            # X on the control, written as two SX when the basis has no X.
+            x_ctrl = (
+                [QBGate(name="x", qubits=(ctrl,), params=())]
+                if "x" in basis
+                else [
+                    QBGate(name="sx", qubits=(ctrl,), params=()),
+                    QBGate(name="sx", qubits=(ctrl,), params=()),
+                ]
+            )
             return [
-                QBGate(name="rz", qubits=(tgt,), params=(-math.pi / 2,)),
+                *x_ctrl,
+                QBGate(name="sx", qubits=(tgt,), params=()),
                 QBGate(name="ecr", qubits=(ctrl, tgt), params=()),
-                QBGate(name="sx", qubits=(ctrl,), params=()),
+                QBGate(name="rz", qubits=(ctrl,), params=(math.pi / 2,)),
             ]
         raise ValueError(
-            f"Cannot decompose 'cx' into basis {set(self._target_basis)}: need 'ecr' in basis"
+            f"Cannot decompose 'cx' into basis {set(basis)}: need 'ecr', 'sx' and 'rz' in basis"
         )
+
+    def _can_reach_cx(self) -> bool:
+        """True when CX is native or can be rewritten through ECR.
+
+        Rules that emit CX rely on ``_decompose_gate`` translating it
+        afterwards when it is not itself in the basis.
+        """
+        basis = self._target_basis
+        return "cx" in basis or ("ecr" in basis and "sx" in basis and "rz" in basis)
 
     def _decompose_swap(self, qubits: tuple[int, ...]) -> list[QBGate]:
         """SWAP -> CX CX CX."""
         a, b = qubits
-        cx_name = "cx" if "cx" in self._target_basis else None
-        if cx_name is None:
+        if not self._can_reach_cx():
             raise ValueError(
-                f"Cannot decompose 'swap' into basis {set(self._target_basis)}: need 'cx'"
+                f"Cannot decompose 'swap' into basis {set(self._target_basis)}: "
+                "need 'cx', or 'ecr' with 'sx' and 'rz'"
             )
         return [
             QBGate(name="cx", qubits=(a, b), params=()),
@@ -90,9 +116,10 @@ class GateDecompositionPass(TransformationPass):
         """
         a, b, c = qubits  # control1, control2, target
 
-        if "cx" not in self._target_basis:
+        if not self._can_reach_cx():
             raise ValueError(
-                f"Cannot decompose 'ccx' into basis {set(self._target_basis)}: need 'cx'"
+                f"Cannot decompose 'ccx' into basis {set(self._target_basis)}: "
+                "need 'cx', or 'ecr' with 'sx' and 'rz'"
             )
 
         # Standard Toffoli decomposition: H, CX, T, Tdg gates

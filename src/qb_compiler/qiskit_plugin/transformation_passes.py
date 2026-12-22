@@ -15,11 +15,18 @@ if TYPE_CHECKING:
 
 
 class QBGateCancellation(TransformationPass):
-    """Qiskit transformation pass that cancels adjacent inverse gates.
+    """Qiskit transformation pass that cancels adjacent self-inverse gate pairs.
 
-    Scans the DAG for adjacent self-inverse gate pairs (e.g. CX-CX,
-    H-H, X-X) and removes them.  Also cancels adjacent rotation gates
-    that sum to zero or 2pi.
+    Scans the DAG for two identical self-inverse gates (CX-CX, CZ-CZ, H-H,
+    X-X, Y-Y, Z-Z, SWAP-SWAP) acting on the same qubits in the same order,
+    with nothing between them on any of those qubits, and removes the pair.
+
+    A pair is only removed when the second gate directly follows the first on
+    every qubit the gate touches. ``CX(0, 1) - H(1) - CX(0, 1)`` is left
+    alone: the two CX gates touch on qubit 0 but not on qubit 1. An odd run
+    such as ``H - H - H`` reduces to a single ``H``.
+
+    Rotation gates are not merged by this pass.
 
     Parameters
     ----------
@@ -28,9 +35,22 @@ class QBGateCancellation(TransformationPass):
         new cancellation opportunities.  Default is 3.
     """
 
+    # Self-inverse gates that cancel when applied twice in succession
+    _SELF_INVERSE = frozenset({"cx", "cz", "h", "x", "y", "z", "swap"})
+
     def __init__(self, *, max_iterations: int = 3) -> None:
         super().__init__()
         self._max_iterations = max_iterations
+
+    @classmethod
+    def _cancellable(cls, node: Any) -> bool:
+        """True for an unconditioned, purely quantum self-inverse gate node."""
+        op = getattr(node, "op", None)
+        if op is None or op.name not in cls._SELF_INVERSE:
+            return False
+        if getattr(node, "cargs", ()):
+            return False
+        return getattr(op, "condition", None) is None
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
         """Run gate cancellation on the DAG.
@@ -40,36 +60,35 @@ class QBGateCancellation(TransformationPass):
 
         Returns the (potentially modified) DAG.
         """
-        # Self-inverse gates that cancel when applied twice in succession
-        self_inverse = {"cx", "cz", "h", "x", "y", "z", "swap"}
-
         for _iteration in range(self._max_iterations):
-            cancelled = False
+            # Node ids, not Python object ids: Qiskit hands out a fresh
+            # wrapper object each time a node is looked up.
+            paired: set[int] = set()
             nodes_to_remove: list[Any] = []
 
-            for node in dag.op_nodes():
-                if node.op.name not in self_inverse:
+            for node in dag.topological_op_nodes():
+                if node._node_id in paired or not self._cancellable(node):
                     continue
 
-                # Check successors on the same qubits
-                for successor in dag.successors(node):
-                    if not hasattr(successor, "op"):
-                        continue
-                    if successor.op.name == node.op.name and successor.qargs == node.qargs:
-                        nodes_to_remove.extend([node, successor])
-                        cancelled = True
-                        break
+                # The partner must be the ONLY successor. A gate has one
+                # outgoing edge per qubit, so a single distinct successor
+                # means the same node follows on every qubit it touches.
+                successors = list(dag.successors(node))
+                if len(successors) != 1:
+                    continue
+                partner = successors[0]
+                if not self._cancellable(partner) or partner._node_id in paired:
+                    continue
+                if partner.op.name != node.op.name or partner.qargs != node.qargs:
+                    continue
 
-            # Remove cancelled pairs
-            seen = set()
-            for n in nodes_to_remove:
-                nid = id(n)
-                if nid not in seen:
-                    seen.add(nid)
-                    dag.remove_op_node(n)
+                paired.update((node._node_id, partner._node_id))
+                nodes_to_remove.extend((node, partner))
 
-            if not cancelled:
+            if not nodes_to_remove:
                 break
+            for n in nodes_to_remove:
+                dag.remove_op_node(n)
 
         return dag
 

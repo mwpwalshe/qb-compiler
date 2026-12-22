@@ -407,9 +407,11 @@ class _BasisTranslationPass(BasePass):
     """Decompose gates not in the target basis set.
 
     Supports a small but useful set of decompositions:
-    - h  -> rz(pi) sx rz(pi)          (IBM basis)
-    - cx -> cz with surrounding h      (Rigetti/IQM basis)
-    - h  -> rx(pi) rz(pi)             (alt decomposition)
+    - h  -> rz(pi/2) sx rz(pi/2)      (IBM basis)
+    - h  -> rz(pi/2) rx(pi/2) rz(pi/2) (rx/rz basis, e.g. Rigetti)
+    - cx -> cz with surrounding h      (cz-native bases)
+
+    Each rule equals the gate it replaces up to a global phase.
     """
 
     name = "basis_translation"
@@ -446,9 +448,11 @@ class _BasisTranslationPass(BasePass):
                     GateOp("rz", q, (pi / 2,)),
                 ]
             if "rx" in basis_set and "rz" in basis_set:
+                # Same shape as the sx rule: rx(pi/2) is sx up to global phase.
                 return [
-                    GateOp("rz", q, (pi,)),
+                    GateOp("rz", q, (pi / 2,)),
                     GateOp("rx", q, (pi / 2,)),
+                    GateOp("rz", q, (pi / 2,)),
                 ]
 
         if op.name == "cx" and len(q) == 2 and "cz" in basis_set:

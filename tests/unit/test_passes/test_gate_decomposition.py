@@ -26,8 +26,8 @@ class TestGateDecomposition:
         gates = result.circuit.gates
         names = [g.name for g in gates]
         assert names == ["rz", "sx", "rz"]
-        assert gates[0].params == (math.pi,)
-        assert gates[2].params == (math.pi,)
+        assert gates[0].params == (math.pi / 2,)
+        assert gates[2].params == (math.pi / 2,)
         assert context["decomposed_gates"] == 1
 
     def test_h_decomposition_rigetti(self) -> None:
