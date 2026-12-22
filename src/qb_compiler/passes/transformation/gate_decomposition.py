@@ -188,6 +188,12 @@ class GateDecompositionPass(TransformationPass):
             else:
                 final.extend(self._decompose_gate(g))
 
+        if gate.condition is not None:
+            # Every gate the rule emits runs under the original condition.
+            final = [
+                QBGate(name=g.name, qubits=g.qubits, params=g.params, condition=gate.condition)
+                for g in final
+            ]
         return final
 
     def transform(self, circuit: QBCircuit, context: dict) -> PassResult:

@@ -35,6 +35,33 @@ FIXED
                      bit, or an if block with an else branch or anything but
                      plain gates inside, is refused with InvalidCircuitError
                      and not guessed at.
+- schedulers         the ASAP, ALAP and noise aware schedulers ordered
+                     operations by qubit only. a gate under a condition could
+                     move ahead of the measurement it reads, and two
+                     measurements into one classical bit could swap. the
+                     circuit DAG now orders reads and writes of a classical
+                     bit as well.
+- decomposition      GateDecompositionPass emitted the gates for a conditional
+                     gate with no condition. every emitted gate now carries
+                     it.
+- cirq               to_cirq dropped a condition; it now refuses one. a round
+                     trip through to_cirq and from_cirq could swap classical
+                     bits; from_cirq now reads the bit back from the keys
+                     to_cirq writes. a measurement with an invert_mask or a
+                     confusion_map was read as a plain measurement and is now
+                     refused.
+- pennylane          from_pennylane read every measurement as a Z readout,
+                     so expval(PauliX(0)) and state() came through as a Z
+                     measurement, and a sample() naming no wires was dropped.
+                     anything but a computational basis readout is now
+                     refused, and a wireless sample, counts or probs reads
+                     every wire. a measurement process in a plain list no
+                     longer raises AttributeError, and a QNode that takes no
+                     arguments is accepted as the docs said. to_pennylane
+                     refuses a condition and a mid-circuit measurement, and
+                     orders its samples by classical bit.
+- DAG node removal   QBDag.remove_node lost the ordering on one qubit when
+                     the neighbours shared two.
 - global phase       a Qiskit circuit holding a global phase gate, or a
                      barrier naming no qubits, raised ValueError in depth.
 - barrier placement  a barrier reached the layout search as a two qubit gate

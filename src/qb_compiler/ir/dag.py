@@ -71,6 +71,12 @@ class QBDag:
         For every qubit, the most recent node that touched that qubit is
         tracked.  When a new operation arrives, edges are added from all
         predecessors on the involved qubits.
+
+        Classical bits order operations too. A measurement writes its
+        classical bit and a conditional gate reads one, so a read follows the
+        last write, and a write follows the last write and every read since.
+        Those edges carry the label ``"c<index>"``; qubit edges carry the
+        qubit index.
         """
         dag = cls(
             n_qubits=circuit.n_qubits,
@@ -80,6 +86,9 @@ class QBDag:
 
         # last node index that touched each qubit
         last_on_qubit: dict[int, int] = {}
+        # last node that wrote each classical bit, and the nodes that read it since
+        last_write: dict[int, int] = {}
+        reads_since_write: dict[int, list[int]] = {}
 
         for op in circuit.iter_ops():
             qubits = _op_qubits(op)
@@ -90,6 +99,23 @@ class QBDag:
                 if pred is not None:
                     dag._dag.add_edge(pred, node_id, q)
                 last_on_qubit[q] = node_id
+
+            if isinstance(op, QBGate) and op.condition is not None:
+                clbit = op.condition[0]
+                writer = last_write.get(clbit)
+                if writer is not None:
+                    dag._dag.add_edge(writer, node_id, f"c{clbit}")
+                reads_since_write.setdefault(clbit, []).append(node_id)
+            elif isinstance(op, QBMeasure):
+                clbit = op.clbit
+                earlier = reads_since_write.pop(clbit, [])
+                writer = last_write.get(clbit)
+                if writer is not None:
+                    earlier.append(writer)
+                for pred in earlier:
+                    if pred != node_id:
+                        dag._dag.add_edge(pred, node_id, f"c{clbit}")
+                last_write[clbit] = node_id
 
         return dag
 
@@ -190,25 +216,21 @@ class QBDag:
         Predecessors are connected directly to successors so dependency
         ordering is preserved.
         """
-        preds = self._dag.predecessor_indices(node_id)
-        succs = self._dag.successor_indices(node_id)
-        # Re-wire: connect each predecessor to each successor on shared qubits
-        pred_qubits: dict[int, set[int]] = {}
-        for pid in preds:
-            edge_data = self._dag.get_edge_data(pid, node_id)
-            pred_qubits.setdefault(pid, set()).add(edge_data)
-        succ_qubits: dict[int, set[int]] = {}
-        for sid in succs:
-            edge_data = self._dag.get_edge_data(node_id, sid)
-            succ_qubits.setdefault(sid, set()).add(edge_data)
+        # Two gates on the same pair of qubits are joined by one edge per
+        # qubit, so read every edge, not one per neighbour.
+        incoming = [(src, label) for src, _, label in self._dag.in_edges(node_id)]
+        outgoing = [(dst, label) for _, dst, label in self._dag.out_edges(node_id)]
 
-        for pid, pqs in pred_qubits.items():
-            for sid, sqs in succ_qubits.items():
-                shared = pqs & sqs
-                for q in shared:
-                    # avoid duplicate edges
-                    if not self._dag.has_edge(pid, sid):
-                        self._dag.add_edge(pid, sid, q)
+        existing = {
+            (src, dst, label)
+            for src, dst, label in self._dag.weighted_edge_list()
+            if src != node_id and dst != node_id
+        }
+        for pid, in_label in incoming:
+            for sid, out_label in outgoing:
+                if in_label == out_label and (pid, sid, in_label) not in existing:
+                    self._dag.add_edge(pid, sid, in_label)
+                    existing.add((pid, sid, in_label))
 
         self._dag.remove_node(node_id)
 

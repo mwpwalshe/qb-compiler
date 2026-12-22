@@ -11,6 +11,7 @@ and measurement.
 from __future__ import annotations
 
 import math
+import re
 from typing import TYPE_CHECKING
 
 from qb_compiler.ir.circuit import QBCircuit
@@ -67,12 +68,22 @@ def _cirq_gate_to_qb(gate: cirq.Gate) -> tuple[str, tuple[float, ...]]:
     raise ValueError(f"Unsupported Cirq gate for conversion: {gate!r}")
 
 
+# Measurement key written by to_cirq: m<position>_<clbit>.
+_OWN_KEY = re.compile(r"m\d+_(\d+)")
+
+
 def from_cirq(circuit: cirq.Circuit) -> QBCircuit:
     """Convert a Cirq :class:`~cirq.Circuit` to a :class:`QBCircuit`.
 
     Qubits are mapped to contiguous integer indices in Cirq's sorted qubit
     order.  Measurements consume one classical bit per measured qubit, in the
-    order encountered.
+    order encountered. A circuit written by :func:`to_cirq` carries the
+    classical bit in each measurement key, and those are read back so a round
+    trip keeps the mapping.
+
+    A measurement with an ``invert_mask`` or a ``confusion_map`` changes the
+    recorded result in a way a plain measurement cannot express, and raises
+    ``ValueError``.
 
     Parameters
     ----------
@@ -92,20 +103,39 @@ def from_cirq(circuit: cirq.Circuit) -> QBCircuit:
         raise ValueError("Cirq circuit has no qubits")
     qubit_map = {q: idx for idx, q in enumerate(qubits)}
 
-    # Count classical bits required by measurements.
+    # Count classical bits required by measurements, and read the classical
+    # bit out of keys in the form to_cirq writes: m<position>_<clbit>.
     n_clbits = 0
+    keyed: list[int | None] = []
     for op in circuit.all_operations():
         if isinstance(op.gate, cirq.MeasurementGate):
+            if any(op.gate.full_invert_mask()) or op.gate.confusion_map:
+                raise ValueError(
+                    f"Unsupported Cirq measurement {op.gate.key!r}: an invert_mask or "
+                    "confusion_map changes the recorded result and cannot be represented"
+                )
             n_clbits += len(op.qubits)
+            match = _OWN_KEY.fullmatch(op.gate.key)
+            keyed.append(int(match.group(1)) if match and len(op.qubits) == 1 else None)
+
+    use_keys = bool(keyed) and all(k is not None for k in keyed) and len(set(keyed)) == len(keyed)
+    if use_keys:
+        n_clbits = max(k for k in keyed if k is not None) + 1
 
     circ = QBCircuit(n_qubits=len(qubits), n_clbits=n_clbits)
 
     clbit_idx = 0
+    measurement_idx = 0
     for op in circuit.all_operations():
         gate = op.gate
         qubit_indices = tuple(qubit_map[q] for q in op.qubits)
 
         if isinstance(gate, cirq.MeasurementGate):
+            key_clbit = keyed[measurement_idx]
+            measurement_idx += 1
+            if use_keys and key_clbit is not None:
+                circ.add_measurement(qubit_indices[0], key_clbit)
+                continue
             for q in qubit_indices:
                 circ.add_measurement(q, clbit_idx)
                 clbit_idx += 1
@@ -124,7 +154,8 @@ def to_cirq(circuit: QBCircuit) -> cirq.Circuit:
     """Convert a :class:`QBCircuit` to a Cirq :class:`~cirq.Circuit`.
 
     Qubit indices become :class:`cirq.LineQubit` objects.  Only the supported
-    common gate set is emitted; other gate names raise ``ValueError``.
+    common gate set is emitted; other gate names raise ``ValueError``, and so
+    does a gate under a classical condition.
 
     Parameters
     ----------
@@ -156,6 +187,12 @@ def to_cirq(circuit: QBCircuit) -> cirq.Circuit:
             continue
         if not isinstance(op, QBGate):
             continue  # pragma: no cover
+
+        if op.condition is not None:
+            raise ValueError(
+                f"Unsupported for Cirq conversion: gate {op.name!r} carries a classical "
+                "condition, which this converter does not emit"
+            )
 
         targets = [qubits[q] for q in op.qubits]
         name = op.name
