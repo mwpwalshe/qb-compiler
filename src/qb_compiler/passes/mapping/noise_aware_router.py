@@ -14,14 +14,28 @@ Algorithm
       (tracking the permutation induced by prior SWAPs).
    b. If the two physical qubits are adjacent on the coupling graph, emit the
       gate directly.
-   c. Otherwise, compute the Dijkstra shortest (lowest-error) path and insert
-      SWAPs along the path to bring the qubits together.  Update the
-      permutation after each SWAP.
+   c. Otherwise, pick the path whose route costs least and insert SWAPs
+      along it to bring the qubits together.  Update the permutation after
+      each SWAP.
 3. Single-qubit gates and measurements are re-mapped through the current
    permutation and emitted unchanged.
 
 Each SWAP decomposes into 3 CX gates, so the error contribution of a single
-SWAP on edge ``(a, b)`` is ``3 * cx_error(a, b)``.
+SWAP on edge ``(a, b)`` is ``3 * cx_error(a, b)``.  The gate itself runs once
+on the last edge of the path, so a path's cost is three times the weight of
+every edge but the last, plus the weight of the last.  That is the quantity
+minimised; a plain shortest path weights every edge the same and can pick
+the worse route.
+
+Register and layout
+-------------------
+Circuit qubit ``i`` starts on physical qubit ``i``.  If a route passes through
+a device qubit beyond the circuit's register, the routed circuit is widened
+to include it.  The SWAPs leave the qubits permuted; the permutation is
+reported as ``final_layout`` (``{qubit: physical qubit holding its state at
+the end}``) in both the pass metadata and the context.  Measurements are
+already re-mapped, so counts need no correction; a comparison of unitaries or
+statevectors must undo ``final_layout`` first.
 """
 
 from __future__ import annotations
@@ -44,6 +58,87 @@ logger = logging.getLogger(__name__)
 # Default 2-qubit gate error used when calibration data is missing for an edge.
 _DEFAULT_EDGE_ERROR = 0.01
 
+# A route must beat the plain shortest path by more than this to replace it,
+# so that ties (uniform errors, for instance) keep resolving the same way.
+_COST_TIE_TOL = 1e-12
+
+
+def _lowest_cost_path(
+    graph: rx.PyGraph,
+    qubit_to_node: dict[int, int],
+    node_to_qubit: dict[int, int],
+    source: int,
+    target: int,
+) -> list[int]:
+    """Return the physical-qubit path from *source* to *target* that is cheapest to route.
+
+    Routing along ``[p0, ..., pk]`` SWAPs across every edge but the last
+    (three two-qubit gates each) and then runs the gate once on the last
+    edge, so the cost is ``3 * sum(w[:-1]) + w[-1]``.  The cheapest such
+    path ends at some neighbour ``u`` of *target* and reaches ``u`` by a
+    shortest path, so it is enough to compare one candidate per neighbour.
+
+    Raises ``ValueError`` if the two qubits are not connected.
+    """
+    src_node = qubit_to_node.get(source)
+    tgt_node = qubit_to_node.get(target)
+    no_path = ValueError(
+        f"No path between physical qubit {source} and {target} in the coupling graph"
+    )
+    if src_node is None or tgt_node is None:
+        raise no_path
+
+    # {node: [node_path]} and {node: distance} for everything reachable.
+    paths = rx.dijkstra_shortest_paths(graph, src_node, weight_fn=float)
+    dists = rx.dijkstra_shortest_path_lengths(graph, src_node, edge_cost_fn=float)
+    if tgt_node not in paths:
+        raise no_path
+
+    # Start from the plain shortest path and keep it unless another route
+    # is strictly cheaper.
+    best_path = list(paths[tgt_node])
+    last_weight = float(graph.get_edge_data(best_path[-2], tgt_node))
+    best_cost = 3.0 * (dists[tgt_node] - last_weight) + last_weight
+
+    for nb_node in graph.neighbors(tgt_node):
+        if nb_node not in paths:
+            continue
+        prefix = list(paths[nb_node])
+        if tgt_node in prefix:
+            continue
+        cost = 3.0 * dists[nb_node] + float(graph.get_edge_data(nb_node, tgt_node))
+        if best_cost - cost > _COST_TIE_TOL:
+            best_cost = cost
+            best_path = [*prefix, tgt_node]
+
+    return [node_to_qubit[nid] for nid in best_path]
+
+
+def _trim_register(routed: QBCircuit, min_qubits: int) -> QBCircuit:
+    """Narrow *routed* to the qubits it uses, but never below *min_qubits*.
+
+    Routing works on a register as wide as the device so a route may pass
+    through any device qubit.  The result keeps the input circuit's width
+    unless a higher physical qubit was actually used.
+    """
+    highest = -1
+    for op in routed.iter_ops():
+        qubits = (op.qubit,) if isinstance(op, QBMeasure) else op.qubits
+        highest = max(highest, *qubits) if qubits else highest
+    width = max(min_qubits, highest + 1)
+    if width == routed.n_qubits:
+        return routed
+
+    trimmed = QBCircuit(n_qubits=width, n_clbits=routed.n_clbits, name=routed.name)
+    for op in routed.iter_ops():
+        if isinstance(op, QBGate):
+            trimmed.add_gate(op)
+        elif isinstance(op, QBMeasure):
+            trimmed.add_measurement(op.qubit, op.clbit)
+        elif isinstance(op, QBBarrier):
+            trimmed.add_barrier(op.qubits)
+    return trimmed
+
 
 class NoiseAwareRouter(TransformationPass):
     """Route 2-qubit gates through lowest-error SWAP paths.
@@ -59,6 +154,13 @@ class NoiseAwareRouter(TransformationPass):
         and merged.  Missing edges default to *default_error*.
     default_error :
         Fallback 2-qubit gate error for edges absent from *gate_errors*.
+
+    Notes
+    -----
+    The routed circuit is permuted by the inserted SWAPs.  The pass reports
+    the permutation as ``final_layout`` in ``PassResult.metadata`` and in
+    the context: ``final_layout[q]`` is the physical qubit that holds the
+    state of circuit qubit ``q`` at the end.
     """
 
     def __init__(
@@ -88,13 +190,17 @@ class NoiseAwareRouter(TransformationPass):
 
     def transform(self, circuit: QBCircuit, context: dict) -> PassResult:
         """Route *circuit* and return the routed version."""
+        # Route on a register that covers the whole device: a path may pass
+        # through device qubits the circuit does not use.
+        n_register = max(circuit.n_qubits, max(self._qubit_to_node, default=-1) + 1)
+
         # logical -> physical mapping (identity at start)
-        log_to_phys: list[int] = list(range(circuit.n_qubits))
+        log_to_phys: list[int] = list(range(n_register))
         # physical -> logical (inverse)
-        phys_to_log: list[int] = list(range(circuit.n_qubits))
+        phys_to_log: list[int] = list(range(n_register))
 
         routed = QBCircuit(
-            n_qubits=circuit.n_qubits,
+            n_qubits=n_register,
             n_clbits=circuit.n_clbits,
             name=circuit.name,
         )
@@ -138,7 +244,7 @@ class NoiseAwareRouter(TransformationPass):
                             )
                         )
                     else:
-                        # Route through lowest-error path.
+                        # Route through the cheapest path.
                         path = self._shortest_path(phys0, phys1)
                         # path = [phys0, ..., phys1]
                         # Insert SWAPs along path[0:-2] to move phys0 next to phys1.
@@ -184,9 +290,17 @@ class NoiseAwareRouter(TransformationPass):
                         )
                     )
 
+        # Keep the input width unless a route used a qubit beyond it.
+        routed = _trim_register(routed, circuit.n_qubits)
+
+        # Where each qubit's state ends up.  Qubits past the trimmed width
+        # were never swapped, so this is a permutation of the register.
+        final_layout = {q: log_to_phys[q] for q in range(routed.n_qubits)}
+
         # Populate context (property_set).
         context["swaps_inserted"] = swaps_inserted
         context["routing_fidelity_cost"] = total_fidelity_cost
+        context["final_layout"] = dict(final_layout)
 
         modified = swaps_inserted > 0
         return PassResult(
@@ -194,6 +308,7 @@ class NoiseAwareRouter(TransformationPass):
             metadata={
                 "swaps_inserted": swaps_inserted,
                 "routing_fidelity_cost": round(total_fidelity_cost, 8),
+                "final_layout": dict(final_layout),
             },
             modified=modified,
         )
@@ -249,23 +364,14 @@ class NoiseAwareRouter(TransformationPass):
         return q1 in self._adjacency.get(q0, set())
 
     def _shortest_path(self, source: int, target: int) -> list[int]:
-        """Return the list of physical qubits on the lowest-error path.
+        """Return the list of physical qubits on the cheapest path to route.
 
-        Uses Dijkstra on the weighted coupling graph.
+        The cost counts three two-qubit gates for every SWAP edge and one
+        for the edge the gate runs on; see :func:`_lowest_cost_path`.
         """
-        src_node = self._qubit_to_node[source]
-        tgt_node = self._qubit_to_node[target]
-
-        # rx.dijkstra_shortest_paths returns {target_node: [node_path]}
-        paths = rx.dijkstra_shortest_paths(self._graph, src_node, target=tgt_node, weight_fn=float)
-
-        if tgt_node not in paths:
-            raise ValueError(
-                f"No path between physical qubit {source} and {target} in the coupling graph"
-            )
-
-        node_path = paths[tgt_node]
-        return [self._node_to_qubit[nid] for nid in node_path]
+        return _lowest_cost_path(
+            self._graph, self._qubit_to_node, self._node_to_qubit, source, target
+        )
 
     @staticmethod
     def _emit_swap(circuit: QBCircuit, q0: int, q1: int) -> None:

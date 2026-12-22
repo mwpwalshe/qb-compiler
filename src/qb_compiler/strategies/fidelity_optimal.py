@@ -174,6 +174,12 @@ class FidelityOptimalStrategy(CompilationStrategy):
         return pm
 
 
+# Common two-qubit gate names to look an edge's error up under.
+_TWO_QUBIT_GATES = ("cz", "cx", "ecr", "rzz", "ms")
+# A gate name no calibration uses, to read a noise model's default error.
+_UNCALIBRATED_GATE = "__uncalibrated__"
+
+
 def _rank_qubits_by_error(
     calibration: CalibrationProvider,
     noise_model: NoiseModel,
@@ -196,21 +202,25 @@ def _compute_edge_weights(
 
     Lower weight = preferred path.  We use ``-log(1 - error)`` so that
     multiplying fidelities becomes additive in the weight space.
+
+    The error of an edge is the lowest one the noise model has for any of
+    the common two-qubit gates on it, however high that is.  An edge with
+    no data gets the model's own default.
     """
     import math
 
     weights: dict[tuple[int, int], float] = {}
     for q1, q2 in coupling_map:
-        # Try common 2-qubit gate names
-        err = None
-        for gate in ("cz", "cx", "ecr", "rzz", "ms"):
-            e = noise_model.gate_error(gate, (q1, q2))
-            # Only use if it looks like real data (not default)
-            if e < 0.019:  # below the conservative default of 0.02
-                err = e
-                break
-        if err is None:
-            err = noise_model.gate_error("cz", (q1, q2))
+        # What the model answers for a gate it has no data on. Comparing
+        # against it tells measured values from the default without assuming
+        # that a measured error is small.
+        default = noise_model.gate_error(_UNCALIBRATED_GATE, (q1, q2))
+        measured = [
+            e
+            for e in (noise_model.gate_error(gate, (q1, q2)) for gate in _TWO_QUBIT_GATES)
+            if e != default
+        ]
+        err = min(measured) if measured else default
 
         # Clamp to avoid log(0)
         err = min(max(err, 1e-10), 1.0 - 1e-10)

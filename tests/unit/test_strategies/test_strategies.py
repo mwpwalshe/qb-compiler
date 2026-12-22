@@ -175,8 +175,8 @@ class TestBudgetAwareStrategy:
         strategy = BudgetAwareStrategy(budget_usd=10.0, shots=1000)
         config = _default_config(backend="ionq_aria")
         strategy.build_pass_manager(config)
-        # Budget $10 / $0.03 = 333 shots
-        assert strategy.effective_shots == 333
+        # ($10 budget - $0.30 per-task fee) / $0.03 = 323 shots
+        assert strategy.effective_shots == 323
         assert strategy.effective_shots < 1000
 
     def test_raises_on_impossible_budget(self) -> None:

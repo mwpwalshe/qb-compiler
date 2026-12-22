@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import heapq
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -74,6 +74,24 @@ _DEFAULT_GATE_ERROR = 0.02
 _DEFAULT_READOUT_ERROR = 0.015
 _DEFAULT_T1_US = 100.0
 _DEFAULT_T2_US = 80.0
+
+# A measured T1 or T2 of zero (or below) describes a qubit that holds no state. Coherence enters
+# the score as 1/T, so the value is floored here: small enough that such a qubit loses to every
+# working one, finite so the score stays a number.
+_MIN_COHERENCE_US = 1e-3
+
+
+def _coherence_times_us(qp: QubitProperties | None) -> tuple[float, float]:
+    """T1 and T2 in microseconds for scoring.
+
+    A missing value (``None``) falls back to the default. A reported value is used as measured,
+    floored at ``_MIN_COHERENCE_US``, so a qubit reported with T1 = 0 scores as dead instead of
+    being handed the default.
+    """
+    t1 = _DEFAULT_T1_US if qp is None or qp.t1_us is None else max(qp.t1_us, _MIN_COHERENCE_US)
+    t2 = _DEFAULT_T2_US if qp is None or qp.t2_us is None else max(qp.t2_us, _MIN_COHERENCE_US)
+    return t1, t2
+
 
 # ── scoring weight defaults ──────────────────────────────────────────
 
@@ -218,7 +236,13 @@ class CalibrationMapper(TransformationPass):
                 if len(gp.qubits) == 2:
                     coupling_set.add(gp.qubits)
             self._coupling_map = sorted(coupling_set)
-            self._n_physical = max(self._qubit_map.keys()) + 1 if self._qubit_map else 0
+            # A qubit can appear in a gate entry without a qubit entry of its own. It still
+            # exists, so the device size is taken over both, which is what a BackendProperties
+            # carrying the same data reports.
+            known_qubits = set(self._qubit_map)
+            for gp in all_gates:
+                known_qubits.update(gp.qubits)
+            self._n_physical = max(known_qubits) + 1 if known_qubits else 0
             self._backend_props = None  # type: ignore[assignment]
 
         # Index the best 2Q gate error by unordered qubit pair.
@@ -229,14 +253,15 @@ class CalibrationMapper(TransformationPass):
         # that map holds an entry per directed pair. Building the lookup once keeps the search
         # proportional to the number of candidates instead of candidates times gate map size.
         #
-        # The stored value folds in _DEFAULT_GATE_ERROR so a lookup miss and a recorded rate worse
-        # than the default both return the default, matching the previous min() behaviour exactly.
+        # The stored value is the recorded rate, limited only to the range a probability can
+        # take. _DEFAULT_GATE_ERROR stands in for a pair with no recorded rate and is not a
+        # ceiling: an edge measured at 90% error has to score as 90%, not as the default.
         self._two_qubit_error: dict[frozenset[int], float] = {}
         for (_gate_type, gate_qubits), gate_props in self._gate_map.items():
             if len(gate_qubits) != 2 or gate_props.error_rate is None:
                 continue
             pair = frozenset(gate_qubits)
-            best = min(_DEFAULT_GATE_ERROR, gate_props.error_rate)
+            best = min(1.0, max(0.0, gate_props.error_rate))
             if pair not in self._two_qubit_error or best < self._two_qubit_error[pair]:
                 self._two_qubit_error[pair] = best
 
@@ -484,15 +509,18 @@ class CalibrationMapper(TransformationPass):
         """Build a weighted interaction graph from the circuit.
 
         Returns a dict mapping ``(q_a, q_b)`` (with ``q_a < q_b``) to the
-        number of 2Q gates between them.
+        number of gates acting on both.  A gate on three or more qubits
+        counts once for every pair of its operands, so all of them are
+        pulled together by the layout search, not only the first two.
         """
         interactions: dict[tuple[int, int], int] = defaultdict(int)
         for op in circuit.iter_ops():
             if isinstance(op, QBGate) and op.num_qubits >= 2:
                 # Normalise edge direction for counting
-                q_sorted = sorted(op.qubits[:2])
-                q_pair: tuple[int, int] = (q_sorted[0], q_sorted[1])
-                interactions[q_pair] += 1
+                q_sorted = sorted(set(op.qubits))
+                for i, q_a in enumerate(q_sorted):
+                    for q_b in q_sorted[i + 1 :]:
+                        interactions[(q_a, q_b)] += 1
         return dict(interactions)
 
     # ── qubit scoring helpers ────────────────────────────────────────
@@ -500,8 +528,7 @@ class CalibrationMapper(TransformationPass):
     def _qubit_score(self, physical_qubit: int) -> float:
         """Lower is better.  Combines coherence, readout error, and T1 asymmetry."""
         qp = self._qubit_map.get(physical_qubit)
-        t1 = qp.t1_us if (qp and qp.t1_us) else _DEFAULT_T1_US
-        t2 = qp.t2_us if (qp and qp.t2_us) else _DEFAULT_T2_US
+        t1, t2 = _coherence_times_us(qp)
         readout = (
             qp.readout_error if (qp and qp.readout_error is not None) else _DEFAULT_READOUT_ERROR
         )
@@ -595,8 +622,7 @@ class CalibrationMapper(TransformationPass):
 
         for _logical_q, physical_q in layout.items():
             qp = self._qubit_map.get(physical_q)
-            t1 = qp.t1_us if (qp and qp.t1_us) else _DEFAULT_T1_US
-            t2 = qp.t2_us if (qp and qp.t2_us) else _DEFAULT_T2_US
+            t1, t2 = _coherence_times_us(qp)
             ro = (
                 qp.readout_error
                 if (qp and qp.readout_error is not None)
@@ -733,6 +759,12 @@ class CalibrationMapper(TransformationPass):
         n_logical_nodes = logical_graph.num_nodes()
         log_node_to_qubit = {nid: q for q, nid in logical_nodes.items()}
 
+        # Logical qubits with no two-qubit gate are not part of the VF2 match. They are placed
+        # before a candidate is scored, so candidates are ranked on the layout that will be
+        # applied and not on the matched part of it alone.
+        needs_completion = n_logical_nodes < circuit.n_qubits
+        spare_ranking = self._rank_spare_qubits() if needs_completion else None
+
         # ML-accelerated candidate filtering
         ml_candidates: set[int] | None = None
         if self._layout_predictor is not None and self._backend_props is not None:
@@ -824,6 +856,9 @@ class CalibrationMapper(TransformationPass):
                     log_q = log_node_to_qubit[log_node]
                     layout[log_q] = phys_q
 
+                if needs_completion:
+                    layout = self._complete_layout(circuit, layout, spare_ranking)
+
                 score = self._score_layout(layout, interactions, circuit)
 
                 if len(heap) < top_k:
@@ -848,9 +883,9 @@ class CalibrationMapper(TransformationPass):
             greedy = self._greedy_layout(circuit, interactions)
             return [greedy]
 
-        # Sort results best-first (lowest score) and complete layouts
+        # Sort results best-first (lowest score). Layouts were completed before scoring.
         results = sorted(heap, key=lambda x: -x[0])
-        completed = [self._complete_layout(circuit, layout) for _, _, layout in results]
+        completed = [layout for _, _, layout in results]
 
         logger.debug(
             "CalibrationMapper: evaluated %d candidates across %d windows, "
@@ -937,32 +972,42 @@ class CalibrationMapper(TransformationPass):
         finally:
             self._layout_predictor = predictor
 
-    def _complete_layout(self, circuit: QBCircuit, partial: dict[int, int]) -> dict[int, int]:
-        """Fill in any unmapped logical qubits with the best available physical qubits."""
-        used_physical = set(partial.values())
+    def _rank_spare_qubits(self) -> list[int]:
+        """Physical qubits in the order they are handed to logical qubits with no 2Q gate.
+
+        Calibrated qubits come first, best score first; qubits with no calibration entry follow in
+        index order as a last resort.
+        """
+        scored = sorted((self._qubit_score(q), q) for q in self._qubit_map)
+        ranking = [q for _, q in scored]
+        calibrated = set(self._qubit_map)
+        ranking.extend(q for q in range(self._n_physical) if q not in calibrated)
+        return ranking
+
+    def _complete_layout(
+        self,
+        circuit: QBCircuit,
+        partial: dict[int, int],
+        spare_ranking: list[int] | None = None,
+    ) -> dict[int, int]:
+        """Fill in any unmapped logical qubits with the best available physical qubits.
+
+        *spare_ranking* is the result of :meth:`_rank_spare_qubits`. Pass it when completing many
+        layouts in a row so the ranking is computed once.
+        """
         layout = dict(partial)
+        if len(layout) >= circuit.n_qubits:
+            return layout
 
-        # Score available physical qubits
-        available = []
-        for phys_q in sorted(self._qubit_map.keys()):
-            if phys_q not in used_physical:
-                available.append((self._qubit_score(phys_q), phys_q))
-        available.sort()
-
-        avail_idx = 0
+        used_physical = set(layout.values())
+        ranking = spare_ranking if spare_ranking is not None else self._rank_spare_qubits()
+        spare = (q for q in ranking if q not in used_physical)
         for log_q in range(circuit.n_qubits):
             if log_q not in layout:
-                if avail_idx < len(available):
-                    layout[log_q] = available[avail_idx][1]
-                    used_physical.add(available[avail_idx][1])
-                    avail_idx += 1
-                else:
-                    # Last resort: find any unused physical qubit
-                    for q in range(self._n_physical):
-                        if q not in used_physical:
-                            layout[log_q] = q
-                            used_physical.add(q)
-                            break
+                phys_q = next(spare, None)
+                if phys_q is None:
+                    break
+                layout[log_q] = phys_q
 
         return layout
 
@@ -971,56 +1016,97 @@ class CalibrationMapper(TransformationPass):
         circuit: QBCircuit,
         interactions: dict[tuple[int, int], int],
     ) -> dict[int, int]:
-        """Greedy fallback: place highest-interaction qubits on lowest-error edges."""
-        # Sort interactions by count (most interactions first)
-        sorted_interactions = sorted(interactions.items(), key=lambda x: -x[1])
+        """Greedy fallback for an interaction graph that does not embed in the coupling map.
 
-        # Score all physical edges
-        edge_scores: list[tuple[float, int, int]] = []
-        seen = set()
+        The heaviest interaction goes on the best physical edge. Every other logical qubit is then
+        placed, most connected to the already placed ones first, on the free physical qubit that
+        is cheapest to reach from its placed partners: the edge error when the two are coupled,
+        and the cost of the SWAPs needed to bring them together when they are not.
+        """
+        adjacency: dict[int, set[int]] = defaultdict(set)
         for q1, q2 in self._coupling_map:
-            edge_key = (min(q1, q2), max(q1, q2))
-            if edge_key not in seen:
-                seen.add(edge_key)
-                err = self._get_two_qubit_error(q1, q2)
-                edge_scores.append((err, edge_key[0], edge_key[1]))
-        edge_scores.sort()
+            if q1 != q2:
+                adjacency[q1].add(q2)
+                adjacency[q2].add(q1)
+        if not adjacency or not interactions:
+            return self._complete_layout(circuit, {})
 
-        layout: dict[int, int] = {}
-        used_physical: set[int] = set()
+        partners: dict[int, dict[int, int]] = defaultdict(dict)
+        for (log_a, log_b), count in interactions.items():
+            partners[log_a][log_b] = count
+            partners[log_b][log_a] = count
 
-        edge_idx = 0
-        for (log_a, log_b), _count in sorted_interactions:
-            if log_a in layout and log_b in layout:
-                continue
+        # Error charged per extra two-qubit gate when a pair has to be routed.
+        recorded = [self._get_two_qubit_error(a, b) for a in adjacency for b in adjacency[a]]
+        mean_error = sum(recorded) / len(recorded)
+        unreachable_hops = len(adjacency) + 1
 
-            # Find the best available edge
-            while edge_idx < len(edge_scores):
-                _, pa, pb = edge_scores[edge_idx]
-                if pa not in used_physical and pb not in used_physical:
-                    break
-                # Allow partial reuse
-                if log_a not in layout and pa not in used_physical and log_b in layout:
-                    layout[log_a] = pa
-                    used_physical.add(pa)
-                    break
-                if log_b not in layout and pb not in used_physical and log_a in layout:
-                    layout[log_b] = pb
-                    used_physical.add(pb)
-                    break
-                edge_idx += 1
-            else:
-                break
+        distances: dict[int, dict[int, int]] = {}
 
-            if edge_idx < len(edge_scores):
-                _, pa, pb = edge_scores[edge_idx]
-                if log_a not in layout:
-                    layout[log_a] = pa
-                    used_physical.add(pa)
-                if log_b not in layout:
-                    layout[log_b] = pb
-                    used_physical.add(pb)
-                edge_idx += 1
+        def hops_from(source: int) -> dict[int, int]:
+            if source not in distances:
+                seen = {source: 0}
+                queue = deque([source])
+                while queue:
+                    node = queue.popleft()
+                    for nxt in adjacency[node]:
+                        if nxt not in seen:
+                            seen[nxt] = seen[node] + 1
+                            queue.append(nxt)
+                distances[source] = seen
+            return distances[source]
+
+        def pair_cost(placed_phys: int, candidate: int) -> float:
+            if candidate in adjacency[placed_phys]:
+                return self._get_two_qubit_error(placed_phys, candidate)
+            hops = hops_from(placed_phys).get(candidate, unreachable_hops)
+            # One SWAP is three two-qubit gates; hops - 1 of them make the pair adjacent.
+            return (3 * (hops - 1) + 1) * mean_error
+
+        # Seed: heaviest interaction on the best edge, scored as transform() scores an edge.
+        (seed_a, seed_b), seed_count = min(interactions.items(), key=lambda kv: (-kv[1], kv[0]))
+        best_edge: tuple[float, int, int] | None = None
+        for q1 in sorted(adjacency):
+            for q2 in sorted(adjacency[q1]):
+                if q1 > q2:
+                    continue
+                edge_cost = (
+                    self._edge_score(q1, q2, seed_count)
+                    + self._qubit_score(q1)
+                    + self._qubit_score(q2)
+                )
+                if best_edge is None or edge_cost < best_edge[0]:
+                    best_edge = (edge_cost, q1, q2)
+        assert best_edge is not None
+        layout: dict[int, int] = {seed_a: best_edge[1], seed_b: best_edge[2]}
+        used_physical = {best_edge[1], best_edge[2]}
+
+        unplaced = set(partners) - set(layout)
+        while unplaced and len(used_physical) < len(adjacency):
+            # Most strongly tied to what is already placed; then busiest; then lowest index.
+            log_q = min(
+                unplaced,
+                key=lambda q: (
+                    -sum(c for other, c in partners[q].items() if other in layout),
+                    -sum(partners[q].values()),
+                    q,
+                ),
+            )
+            placed_partners = [(layout[o], c) for o, c in partners[log_q].items() if o in layout]
+            best_phys: tuple[float, int] | None = None
+            for candidate in sorted(adjacency):
+                if candidate in used_physical:
+                    continue
+                cost = self._qubit_score(candidate) + sum(
+                    self._config.gate_error_weight * count * pair_cost(phys, candidate)
+                    for phys, count in placed_partners
+                )
+                if best_phys is None or cost < best_phys[0]:
+                    best_phys = (cost, candidate)
+            assert best_phys is not None
+            layout[log_q] = best_phys[1]
+            used_physical.add(best_phys[1])
+            unplaced.discard(log_q)
 
         # Complete unmapped qubits
         return self._complete_layout(circuit, layout)
@@ -1152,6 +1238,10 @@ class CalibrationMapper(TransformationPass):
         Returns deduplicated layouts that Qiskit's VF2PostLayout selects.
         These are injected into our candidate pool so we can never pick
         a worse layout than Qiskit.
+
+        Two layouts are the same only when every logical qubit lands on the
+        same physical qubit.  The same physical qubits with the logical
+        qubits arranged differently route differently, so both are kept.
         """
         try:
             from qiskit import transpile
@@ -1163,7 +1253,7 @@ class CalibrationMapper(TransformationPass):
             return []
 
         n_logical = circuit.n_qubits
-        seen_qubit_sets: list[frozenset[int]] = []
+        seen_layouts: set[tuple[int, ...]] = set()
         unique_layouts: list[dict[int, int]] = []
 
         for seed in range(n_seeds):
@@ -1181,11 +1271,10 @@ class CalibrationMapper(TransformationPass):
                     phys = list(range(n_logical))
 
                 layout = {i: phys[i] for i in range(n_logical)}
-                qset = frozenset(phys)
 
-                # Deduplicate by physical qubit set
-                if qset not in seen_qubit_sets:
-                    seen_qubit_sets.append(qset)
+                # Deduplicate on the full logical -> physical assignment
+                if tuple(phys) not in seen_layouts:
+                    seen_layouts.add(tuple(phys))
                     unique_layouts.append(layout)
             except Exception:
                 logger.debug("Qiskit seed %d failed", seed, exc_info=True)
@@ -1203,9 +1292,8 @@ class CalibrationMapper(TransformationPass):
         layout: dict[int, int],
         candidates: list[dict[int, int]],
     ) -> bool:
-        """Check if a layout (by physical qubit set) is already in candidates."""
-        target_set = frozenset(layout.values())
-        return any(frozenset(c.values()) == target_set for c in candidates)
+        """Check if the same logical -> physical assignment is already in candidates."""
+        return any(c == layout for c in candidates)
 
     def _routed_fidelity(self, tc: Any) -> float:
         """Estimate fidelity from a transpiled circuit's actual 2Q gate placements.

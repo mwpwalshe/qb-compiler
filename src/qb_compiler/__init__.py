@@ -289,6 +289,13 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
     PassManager
         A Qiskit ``StagedPassManager`` ready to ``.run()`` circuits.
 
+    Raises
+    ------
+    QiskitBasisNotSupportedError
+        If *backend* is the name of a backend whose native gates are not
+        standard Qiskit gates (the IonQ, IQM and Quantinuum entries). Pass
+        the vendor's Qiskit backend object or a ``Target`` instead.
+
     Examples
     --------
     >>> from qb_compiler import passmanager
@@ -301,7 +308,10 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
     # the module, not plain global lookups inside a function defined in it.
     from qb_compiler.config import BACKEND_CONFIGS
     from qb_compiler.qiskit_plugin.calibration_pass import QBCalibrationPass
-    from qb_compiler.qiskit_plugin.transpiler_plugin import calibration_layout_stage
+    from qb_compiler.qiskit_plugin.transpiler_plugin import (
+        _require_qiskit_basis,
+        calibration_layout_stage,
+    )
 
     target = None
     basis_gates = None
@@ -312,6 +322,7 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
         spec = BACKEND_CONFIGS.get(backend)
         if spec is not None:
             basis_gates = list(spec.basis_gates)
+            _require_qiskit_basis(basis_gates, backend)
         pm = generate_preset_pass_manager(
             optimization_level=optimization_level,
             basis_gates=basis_gates,

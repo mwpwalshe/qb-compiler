@@ -4,7 +4,7 @@ Applies known circuit identities to reduce gate count:
 
 - **X-X cancellation**: Two consecutive X gates on the same qubit → identity
 - **CX-CX cancellation**: Two consecutive CX gates on the same qubit pair → identity
-- **H-CX-H simplification**: H(t) CX(c,t) H(t) → CX(t,c) (control/target swap)
+- **H-CX-H simplification**: H(t) CX(c,t) H(t) → CZ(c,t)
 
 Reports how many simplifications were applied.
 """
@@ -17,6 +17,10 @@ from qb_compiler.passes.base import PassResult, TransformationPass
 
 # Self-inverse gates handled by GateCancellationPass are also caught here
 # for completeness, but the primary value-add is the H-CX-H template.
+#
+# Every rule here is an exact unitary identity.  Conjugating the target of a
+# CX with Hadamards gives a CZ, not a reversed CX: reversing a CX takes a
+# Hadamard on *both* qubits on both sides, which this pass does not match.
 
 
 class CircuitSimplifier(TransformationPass):
@@ -26,9 +30,11 @@ class CircuitSimplifier(TransformationPass):
 
     1. **X-X → identity** (same qubit, no intervening ops on that qubit)
     2. **CX-CX → identity** (same qubit pair)
-    3. **H-CX-H → CX with swapped control/target**
+    3. **H-CX-H → CZ**
        When ``H(t), CX(c, t), H(t)`` appears and no other operation
-       touches qubit ``t`` in between, it is replaced by ``CX(t, c)``.
+       touches qubit ``t`` in between, it is replaced by ``CZ(c, t)``,
+       emitted where the CX was so that gates on ``c`` before and after
+       the CX keep their order relative to it.
     """
 
     @property
@@ -41,19 +47,24 @@ class CircuitSimplifier(TransformationPass):
         simplifications = 0
         skip: set[int] = set()
 
-        for i, op in enumerate(ops):
+        for i in range(len(ops)):
             if i in skip:
                 continue
+            # Read from the list each time: a matched template rewrites a
+            # later entry of *ops* in place.
+            op = ops[i]
 
             if not isinstance(op, QBGate) or op.condition is not None:
                 result_ops.append(op)
                 continue
 
-            # Try H-CX-H template: H(t), CX(c,t), H(t) → CX(t,c)
+            # Try H-CX-H template: H(t), CX(c,t), H(t) → CZ(c,t)
             if op.name == "h" and op.num_qubits == 1:
                 matched = self._try_h_cx_h(ops, i, skip)
                 if matched is not None:
-                    result_ops.append(matched)
+                    # The CZ now sits at the CX's index and is emitted (or
+                    # cancelled against a following CZ) when the scan gets
+                    # there; this H is dropped.
                     simplifications += 1
                     continue
 
@@ -94,7 +105,13 @@ class CircuitSimplifier(TransformationPass):
     def _try_h_cx_h(ops: list[Operation], i: int, skip: set[int]) -> QBGate | None:
         """Try to match H(t), CX(c, t), H(t) starting at index *i*.
 
-        Returns a replacement CX(t, c) gate if matched, else None.
+        On a match the CX entry of *ops* is replaced in place by CZ(c, t),
+        both H gates are marked consumed in *skip*, and the CZ is returned.
+        Returns None if the template does not match.
+
+        The CZ takes the CX's position, not the first H's: a gate on the
+        control that sits between the first H and the CX must stay ahead of
+        the two-qubit gate.
         """
         h1 = ops[i]
         if not isinstance(h1, QBGate) or h1.name != "h" or h1.num_qubits != 1:
@@ -154,11 +171,13 @@ class CircuitSimplifier(TransformationPass):
         ):
             return None
 
-        # Match! Mark j and k as consumed.
-        skip.add(j)
+        # Match!  H(t) CX(c,t) H(t) == CZ(c,t).  Replace the CX where it
+        # stands and consume both H gates.
+        cz = QBGate(name="cz", qubits=(control, target))
+        ops[j] = cz
+        skip.add(i)
         skip.add(k)
-        # i is consumed by the caller (not added to result_ops)
-        return QBGate(name="cx", qubits=(target, control))
+        return cz
 
     @staticmethod
     def _try_cancel(ops: list[Operation], i: int, skip: set[int]) -> bool:

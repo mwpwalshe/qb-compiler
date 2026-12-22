@@ -107,15 +107,20 @@ def _as_datetime(value: Any) -> datetime | None:
 
 
 def _raw_timestamp(source: Any) -> Any:
-    """Pull the timestamp off a provider, a snapshot, or a plain dict."""
-    ts = getattr(source, "timestamp", None)
-    if ts is not None:
-        return ts
+    """Pull the timestamp off a provider, a snapshot, or a plain dict.
+
+    A provider that wraps a snapshot is read through the snapshot. The provider's own
+    ``timestamp`` is always a datetime, so for a snapshot with no timestamp, or one marked
+    synthetic, it holds a stand-in value that would be reported as a measured age.
+    """
     props = getattr(source, "backend_properties", None)
     if props is not None:
         ts = getattr(props, "timestamp", None)
         if ts is not None:
             return ts
+    ts = getattr(source, "timestamp", None)
+    if ts is not None:
+        return ts
     if isinstance(source, dict):
         for key in ("timestamp", "last_update_date", "calibration_timestamp"):
             if source.get(key) is not None:

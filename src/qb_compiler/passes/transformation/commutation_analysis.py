@@ -6,8 +6,11 @@ Currently handles:
 - **RZ + RZ merge**: ``RZ(a)`` followed by ``RZ(b)`` on the same qubit
   collapses to ``RZ(a + b)``.  Applies to all same-axis rotation gates
   (``rz``, ``rx``, ``ry``, ``p``, ``u1``, ``rzz``, ``rxx``, ``ryy``).
-- **Identity elimination**: merged rotations that evaluate to angle 0
-  (within tolerance) are removed entirely.
+- **Identity elimination**: merged rotations that evaluate to the identity
+  (within tolerance) are removed entirely.  The period is 2π for the plain
+  rotations and phase gates (up to a global phase) and 4π for the
+  controlled rotations ``crx``/``cry``/``crz``: at 2π a controlled rotation
+  is a Z on the control, not the identity.
 """
 
 from __future__ import annotations
@@ -24,8 +27,20 @@ _MERGEABLE_ROTATIONS: frozenset[str] = frozenset(
     {"rz", "rx", "ry", "p", "u1", "rzz", "rxx", "ryy", "crz", "crx", "cry", "cp"}
 )
 
+# Controlled rotations: R(2π) = -I, so the controlled gate at 2π applies a
+# phase of -1 only when the control is |1>, which is a Z on the control.  The
+# gate is the identity only at multiples of 4π.
+_FOUR_PI_PERIODIC: frozenset[str] = frozenset({"crz", "crx", "cry"})
+
 # Tolerance for treating a rotation angle as zero.
 _ZERO_TOL = 1e-10
+
+
+def _is_identity_angle(name: str, angle: float) -> bool:
+    """True if rotation *name* by *angle* is the identity up to a global phase."""
+    period = 4 * math.pi if name in _FOUR_PI_PERIODIC else 2 * math.pi
+    remainder = angle % period
+    return remainder < _ZERO_TOL or period - remainder < _ZERO_TOL
 
 
 class CommutationOptimizer(TransformationPass):
@@ -86,11 +101,7 @@ class CommutationOptimizer(TransformationPass):
                                 result_ops.append(ops[k])
 
                             # Check if result is effectively zero
-                            if all(
-                                abs(p % (2 * math.pi)) < _ZERO_TOL
-                                or abs(p % (2 * math.pi) - 2 * math.pi) < _ZERO_TOL
-                                for p in merged_params
-                            ):
+                            if all(_is_identity_angle(op.name, p) for p in merged_params):
                                 eliminations += 1
                             else:
                                 result_ops.append(

@@ -36,6 +36,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -121,21 +122,34 @@ class TemporalCorrelationAnalyzer:
 
     def _analyze(self) -> CorrelationResult:
         """Run the full temporal correlation analysis."""
-        # Collect per-qubit readout error time series
-        qubit_series: dict[int, list[float]] = {}
-        for snap in self._snapshots:
+        # Collect per-qubit readout error readings, keyed by snapshot index
+        # so that a reading missing from one snapshot leaves a gap instead
+        # of shifting every later reading one place earlier.
+        qubit_readings: dict[int, dict[int, float]] = {}
+        for idx, snap in enumerate(self._snapshots):
             for qp in snap.qubit_properties:
                 ro = qp.readout_error
                 if ro is not None:
-                    qubit_series.setdefault(qp.qubit_id, []).append(ro)
+                    qubit_readings.setdefault(qp.qubit_id, {})[idx] = ro
 
-        # Collect per-edge gate error time series
-        edge_series: dict[tuple[int, int], list[float]] = {}
-        for snap in self._snapshots:
+        # Readings in time order, gaps dropped (volatility and drift).
+        qubit_series: dict[int, list[float]] = {
+            qid: [readings[idx] for idx in sorted(readings)]
+            for qid, readings in qubit_readings.items()
+        }
+
+        # Collect gate error time series.  One series per gate type and
+        # qubit order: the two directions of an edge, or two gate types on
+        # it, are different gates with different errors, and reading them as
+        # consecutive samples of one series would report the difference
+        # between them as change over time.
+        gate_series: dict[tuple[str, tuple[int, ...]], dict[int, float]] = {}
+        for idx, snap in enumerate(self._snapshots):
             for gp in snap.gate_properties:
                 if len(gp.qubits) == 2 and gp.error_rate is not None:
-                    key = (min(gp.qubits), max(gp.qubits))
-                    edge_series.setdefault(key, []).append(gp.error_rate)
+                    gate_series.setdefault((gp.gate_type, tuple(gp.qubits)), {})[idx] = (
+                        gp.error_rate
+                    )
 
         n_snaps = len(self._snapshots)
 
@@ -165,30 +179,41 @@ class TemporalCorrelationAnalyzer:
                 connected_pairs.add((min(q0, q1), max(q0, q1)))
 
         for q0, q1 in connected_pairs:
-            s0 = qubit_series.get(q0, [])
-            s1 = qubit_series.get(q1, [])
-            min_len = min(len(s0), len(s1))
-            if min_len >= 2:
-                # Compute deltas (changes between consecutive snapshots)
-                d0 = [s0[i + 1] - s0[i] for i in range(min_len - 1)]
-                d1 = [s1[i + 1] - s1[i] for i in range(min_len - 1)]
+            r0 = qubit_readings.get(q0, {})
+            r1 = qubit_readings.get(q1, {})
+            # Only snapshots in which both qubits were read, so the two
+            # series stay aligned in time.
+            common = sorted(r0.keys() & r1.keys())
+            if len(common) >= 2:
+                # Compute deltas (changes between consecutive common snapshots)
+                d0 = [r0[b] - r0[a] for a, b in pairwise(common)]
+                d1 = [r1[b] - r1[a] for a, b in pairwise(common)]
                 corr = self._pearson(d0, d1)
                 if corr is not None:
                     edge_corr[(q0, q1)] = corr
 
         # Also add gate-error-based correlation for edges
-        for edge_key, series in edge_series.items():
+        gate_edge_score: dict[tuple[int, int], float] = {}
+        for (_gate_type, qubits), readings in gate_series.items():
+            series = [readings[idx] for idx in sorted(readings)]
             if len(series) >= 2:
                 # Gate error volatility contributes to edge instability
                 mean = sum(series) / len(series)
                 variance = sum((x - mean) ** 2 for x in series) / len(series)
                 gate_vol = math.sqrt(variance)
-                # If gate error is volatile, penalize the edge even if
-                # the qubit readout correlation is low
-                if edge_key not in edge_corr and mean > 1e-9:
+                if mean > 1e-9:
                     # Use gate volatility as a proxy for correlation
-                    # Normalise by mean to get coefficient of variation
-                    edge_corr[edge_key] = min(gate_vol / mean, 1.0)
+                    # Normalise by mean to get coefficient of variation.
+                    # An edge takes the score of its most volatile gate.
+                    edge_key = (min(qubits), max(qubits))
+                    score = min(gate_vol / mean, 1.0)
+                    gate_edge_score[edge_key] = max(gate_edge_score.get(edge_key, 0.0), score)
+
+        # If gate error is volatile, penalize the edge even if the qubit
+        # readout correlation is low
+        for edge_key, score in gate_edge_score.items():
+            if edge_key not in edge_corr:
+                edge_corr[edge_key] = score
 
         logger.info(
             "TemporalCorrelationAnalyzer: %d qubits, %d edges, %d snapshots",

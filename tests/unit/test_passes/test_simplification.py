@@ -39,7 +39,7 @@ class TestCircuitSimplifier:
         assert result.circuit.gate_count == 0
 
     def test_h_cx_h_simplification(self) -> None:
-        """H(t) CX(c,t) H(t) should simplify to CX(t,c)."""
+        """H(t) CX(c,t) H(t) should simplify to CZ(c,t)."""
         circ = QBCircuit(n_qubits=2)
         circ.add_gate(QBGate(name="h", qubits=(1,)))
         circ.add_gate(QBGate(name="cx", qubits=(0, 1)))
@@ -52,8 +52,11 @@ class TestCircuitSimplifier:
         assert result.modified is True
         assert result.circuit.gate_count == 1
         gate = result.circuit.gates[0]
-        assert gate.name == "cx"
-        assert gate.qubits == (1, 0)  # control/target swapped
+        # Conjugating the target with H turns CX into CZ.  (Reversing a CX
+        # needs H on both qubits; the unitaries are compared in
+        # tests/unit/test_passes_fix_rewrites.py.)
+        assert gate.name == "cz"
+        assert gate.qubits == (0, 1)
 
     def test_no_simplification_needed(self) -> None:
         """Circuit with no simplifiable patterns should pass through."""

@@ -25,7 +25,7 @@ from qb_compiler.exceptions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from qb_compiler.calibration.models.backend_properties import BackendProperties
 
@@ -225,7 +225,8 @@ class GateOp:
 
     @property
     def is_two_qubit(self) -> bool:
-        return len(self.qubits) == 2
+        # A barrier across two qubits is a directive, not a two-qubit gate.
+        return len(self.qubits) == 2 and self.name != "barrier"
 
 
 class QBCircuit:
@@ -291,7 +292,8 @@ class QBCircuit:
 
     @property
     def gate_count(self) -> int:
-        return len(self.ops)
+        """Number of operations, not counting barriers (as Qiskit's ``size()``)."""
+        return sum(1 for op in self.ops if op.name != "barrier")
 
     @property
     def two_qubit_count(self) -> int:
@@ -299,12 +301,15 @@ class QBCircuit:
 
     @property
     def depth(self) -> int:
-        """Circuit depth computed via a per-qubit occupancy scan."""
+        """Circuit depth computed via a per-qubit occupancy scan.
+
+        Barriers take no time and add no layer, which matches Qiskit's ``depth()``.
+        """
         if not self.ops:
             return 0
         qubit_time: list[int] = [0] * self.n_qubits
         for op in self.ops:
-            if not op.qubits:
+            if not op.qubits or op.name == "barrier":
                 continue  # global phase and the like occupy no qubit
             layer = max(qubit_time[q] for q in op.qubits) + 1
             for q in op.qubits:
@@ -328,6 +333,54 @@ class QBCircuit:
 
     def __repr__(self) -> str:
         return f"QBCircuit(n_qubits={self.n_qubits}, ops={self.gate_count}, depth={self.depth})"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Fidelity estimate helpers
+# ═══════════════════════════════════════════════════════════════════════
+
+# Two-qubit gates in the standard decomposition of gates on three qubits.
+_TWO_QUBIT_EQUIVALENTS: dict[str, int] = {
+    "ccx": 6,
+    "toffoli": 6,
+    "ccz": 6,
+    "cswap": 8,
+    "fredkin": 8,
+    "rccx": 3,
+}
+
+# Error charged to a single-qubit gate when the snapshot carries no better number.
+_DEFAULT_ROUTED_1Q_ERROR = 0.001
+
+
+def _two_qubit_equivalents(name: str, n_qubits: int) -> int:
+    """Two-qubit gates a gate on three or more qubits costs once decomposed.
+
+    Known gates use the count of their standard decomposition. Anything else is charged
+    ``n_qubits - 1``, the fewest two-qubit gates that can connect that many qubits, so the
+    estimate for an unknown gate is a floor and never cheaper than a single two-qubit gate.
+    """
+    return _TWO_QUBIT_EQUIVALENTS.get(name.lower(), max(n_qubits - 1, 1))
+
+
+def _multi_qubit_fidelity(
+    name: str,
+    qubits: Sequence[int],
+    pair_error: Callable[[int, int], float],
+) -> float:
+    """Fidelity factor of one gate on three or more qubits.
+
+    The two-qubit gates of the decomposition are spread evenly over the pairs of operands, which
+    is exact for a Toffoli (two on each of its three pairs) and an approximation elsewhere.
+    """
+    pairs = [(a, b) for i, a in enumerate(qubits) for b in qubits[i + 1 :]]
+    if not pairs:
+        return 1.0
+    per_pair = _two_qubit_equivalents(name, len(qubits)) / len(pairs)
+    factor = 1.0
+    for a, b in pairs:
+        factor *= max(0.0, 1.0 - pair_error(a, b)) ** per_pair
+    return factor
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1004,8 +1057,14 @@ class QBCompiler:
                 circuit = any_to_compiler_circuit(circuit)
             except (TypeError, ValueError) as exc:
                 raise InvalidCircuitError(str(exc)) from exc
-        if circuit.gate_count == 0:
+        if not circuit.ops:
             raise InvalidCircuitError("Cannot compile an empty circuit")
+        spec = self.config.backend_spec
+        if spec is not None and circuit.n_qubits > spec.n_qubits:
+            raise InvalidCircuitError(
+                f"Circuit uses {circuit.n_qubits} qubits but backend "
+                f"'{self.config.backend}' has {spec.n_qubits}"
+            )
 
         active_strategy = strategy or self.strategy
         if active_strategy not in self.STRATEGIES:
@@ -1252,6 +1311,12 @@ class QBCompiler:
                     fidelity *= 1.0 - spec.median_readout_error
                 elif len(inst.qubits) == 2:
                     fidelity *= 1.0 - spec.median_cx_error
+                elif len(inst.qubits) > 2:
+                    fidelity *= _multi_qubit_fidelity(
+                        inst.operation.name,
+                        range(len(inst.qubits)),
+                        lambda _a, _b: spec.median_cx_error,
+                    )
                 else:
                     fidelity *= 1.0 - spec.median_cx_error / 10.0
             return max(0.0, fidelity)
@@ -1280,9 +1345,16 @@ class QBCompiler:
                 q1 = tc.find_bit(inst.qubits[1]).index
                 err = gate_map.get(frozenset({q0, q1}), 0.01)
                 fidelity *= 1.0 - err
-            elif inst.operation.name not in ("x", "y"):
-                # Single-qubit gate (skip DD x/y gates from error calc)
-                fidelity *= 1.0 - 0.001
+            elif len(inst.qubits) > 2:
+                fidelity *= _multi_qubit_fidelity(
+                    inst.operation.name,
+                    [tc.find_bit(q).index for q in inst.qubits],
+                    lambda a, b: gate_map.get(frozenset({a, b}), 0.01),
+                )
+            else:
+                # Single-qubit gate. X and Y are charged like any other: they are physical
+                # pulses whether they come from the circuit or from a DD sequence.
+                fidelity *= 1.0 - _DEFAULT_ROUTED_1Q_ERROR
         return max(0.0, fidelity)
 
     def _estimate_fidelity_with_dd(
@@ -1366,6 +1438,12 @@ class QBCompiler:
                 continue
             if op.is_two_qubit:
                 err = self._cx_error(op.qubits, spec)
+            elif len(op.qubits) > 2:
+                # Charged as the two-qubit gates it decomposes into.
+                fidelity *= _multi_qubit_fidelity(
+                    op.name, op.qubits, lambda a, b: self._cx_error((a, b), spec)
+                )
+                continue
             else:
                 # Single-qubit gates: error ≈ cx_error / 10
                 err = spec.median_cx_error / 10.0
@@ -1404,6 +1482,17 @@ class QBCompiler:
 
         spec = self.config.backend_spec
 
+        def pair_error(log_a: int, log_b: int) -> float:
+            # Map logical qubits to physical for error lookup
+            phys_0 = layout.get(log_a, log_a)
+            phys_1 = layout.get(log_b, log_b)
+            err_val = gate_map.get((phys_0, phys_1))
+            if err_val is None:
+                err_val = gate_map.get((phys_1, phys_0))
+            if err_val is None:
+                err_val = spec.median_cx_error if spec else 0.01
+            return float(err_val)
+
         for op in circuit.ops:
             if op.name == "measure":
                 phys_q = layout.get(op.qubits[0], op.qubits[0])
@@ -1413,16 +1502,11 @@ class QBCompiler:
             if op.name in ("reset", "barrier"):
                 continue
 
-            if len(op.qubits) >= 2:
-                # Map logical qubits to physical for error lookup
-                phys_0 = layout.get(op.qubits[0], op.qubits[0])
-                phys_1 = layout.get(op.qubits[1], op.qubits[1])
-                err_val = gate_map.get((phys_0, phys_1))
-                if err_val is None:
-                    err_val = gate_map.get((phys_1, phys_0))
-                if err_val is None:
-                    err_val = spec.median_cx_error if spec else 0.01
-                fidelity *= 1.0 - err_val
+            if len(op.qubits) == 2:
+                fidelity *= 1.0 - pair_error(op.qubits[0], op.qubits[1])
+            elif len(op.qubits) > 2:
+                # Charged as the two-qubit gates it decomposes into, on every pair of operands.
+                fidelity *= _multi_qubit_fidelity(op.name, op.qubits, pair_error)
             else:
                 # Single-qubit gate error (unchanged from baseline)
                 err = (spec.median_cx_error if spec else 0.01) / 10.0

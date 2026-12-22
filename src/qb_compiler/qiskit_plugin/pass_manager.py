@@ -15,6 +15,7 @@ from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qb_compiler.qiskit_plugin.transpiler_plugin import (
     QBCalibrationLayout,
     _load_calibration_dict,
+    _require_qiskit_basis,
     calibration_layout_stage,
 )
 
@@ -42,7 +43,13 @@ class QBPassManager:
         Target basis gate set (e.g. ``["cx", "rz", "sx", "x", "id"]``).
     coupling_map:
         Device coupling map as a list of ``[q_i, q_j]`` edges, or a
-        Qiskit :class:`CouplingMap`.
+        Qiskit :class:`CouplingMap`. An empty list means no coupling map,
+        the same as ``None``.
+
+    Raises
+    ------
+    QiskitBasisNotSupportedError
+        If *basis_gates* names a gate that is not a standard Qiskit gate.
     """
 
     def __init__(
@@ -51,21 +58,26 @@ class QBPassManager:
         calibration_data: dict | str | Path | None = None,
         basis_gates: list[str] | None = None,
         coupling_map: CouplingMap | list[list[int]] | None = None,
+        *,
+        _backend_name: str | None = None,
     ) -> None:
         self._opt_level = optimization_level
+        _require_qiskit_basis(basis_gates, _backend_name)
 
         # Parse calibration
         self._cal_dict: dict | None = None
         if calibration_data is not None:
             self._cal_dict = _load_calibration_dict(calibration_data)
 
-        # Resolve coupling map
+        # Resolve coupling map. An edge list with no edges says nothing about
+        # topology, so it is treated as no coupling map at all: Qiskit cannot
+        # build a pipeline around a zero-qubit device.
         if coupling_map is not None and not isinstance(coupling_map, CouplingMap):
-            coupling_map = CouplingMap(couplinglist=coupling_map)
-        elif (
-            coupling_map is None and self._cal_dict is not None and "coupling_map" in self._cal_dict
-        ):
-            coupling_map = CouplingMap(couplinglist=self._cal_dict["coupling_map"])
+            coupling_map = CouplingMap(couplinglist=coupling_map) if len(coupling_map) else None
+        if coupling_map is None and self._cal_dict is not None:
+            cal_edges = self._cal_dict.get("coupling_map")
+            if cal_edges:
+                coupling_map = CouplingMap(couplinglist=cal_edges)
 
         self._coupling_map = coupling_map
         self._basis_gates = basis_gates
@@ -137,22 +149,25 @@ class QBPassManager:
             Optional calibration dict or path.
         optimization_level:
             Qiskit optimization level (0-3).
+
+        Raises
+        ------
+        QiskitBasisNotSupportedError
+            If the backend's native gates are not standard Qiskit gates
+            (the IonQ, IQM and Quantinuum entries).
         """
         from qb_compiler.config import get_backend_spec
 
         spec = get_backend_spec(backend)
 
-        # Build coupling map from calibration if available
-        coupling_map = None
+        # The coupling map comes from the calibration, when it has one.
         cal_dict = None
         if calibration_data is not None:
             cal_dict = _load_calibration_dict(calibration_data)
-            if "coupling_map" in cal_dict:
-                coupling_map = CouplingMap(couplinglist=cal_dict["coupling_map"])
 
         return cls(
             optimization_level=optimization_level,
             calibration_data=cal_dict,
             basis_gates=list(spec.basis_gates),
-            coupling_map=coupling_map,
+            _backend_name=backend,
         )

@@ -23,7 +23,9 @@ Usage::
 
 from __future__ import annotations
 
+import copy
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -38,11 +40,13 @@ def _ensure_delay_supported(target: Any) -> Any:
     Qiskit's ``PadDynamicalDecoupling`` skips qubits where delay is
     not listed as a supported instruction.  Real backend targets
     include it, but synthetic targets built from calibration JSON
-    often do not.  This helper adds it if missing.
+    often do not.  When it is missing this helper returns a copy of the
+    target with delay added; the caller's target is never modified.
     """
     if "delay" not in target.operation_names:
         from qiskit.circuit import Delay, Parameter
 
+        target = copy.deepcopy(target)
         delay_param = Parameter("t")
         n_q = target.num_qubits
         target.add_instruction(
@@ -50,8 +54,38 @@ def _ensure_delay_supported(target: Any) -> Any:
             {(q,): None for q in range(n_q)},
             name="delay",
         )
-        logger.debug("Added delay instruction to target (%d qubits)", n_q)
+        logger.debug("Added delay instruction to a copy of the target (%d qubits)", n_q)
     return target
+
+
+def _build_dd_sequence(dd_type: str, target: Any) -> tuple[list[Any], list[float] | None]:
+    """Return ``(dd_sequence, spacing)`` for *dd_type* in gates *target* supports.
+
+    ``PadDynamicalDecoupling`` inserts nothing on a qubit whose target lacks
+    any gate of the sequence.  Targets with an ``rz``/``sx``/``x`` basis (IBM
+    Eagle and Heron, for example) have no native Y, so XY4 is built there
+    from the identity ``Y = RZ(pi) . X`` up to a global phase: each Y pulse
+    becomes a virtual ``rz(pi)`` immediately followed by an X pulse.  The
+    spacing puts the pulses at the same four instants as plain XY4.
+
+    ``spacing`` is ``None`` when Qiskit's default (balanced) spacing applies.
+    """
+    from qiskit.circuit.library import RZGate, XGate, YGate
+
+    if dd_type != "XY4":
+        return [XGate(), XGate()], None
+
+    names = set(getattr(target, "operation_names", ()))
+    if "y" in names or not {"x", "rz"} <= names:
+        # Native Y, or nothing to build one from: use the textbook sequence
+        # and let Qiskit decide per qubit.
+        return [XGate(), YGate(), XGate(), YGate()], None
+
+    sequence = [XGate(), RZGate(math.pi), XGate(), XGate(), RZGate(math.pi), XGate()]
+    # Slack fractions before, between and after the six gates.  The zeros
+    # keep each rz(pi) attached to the X that completes its Y pulse.
+    spacing = [1 / 8, 1 / 4, 0.0, 1 / 4, 1 / 4, 0.0, 1 / 8]
+    return sequence, spacing
 
 
 def insert_dd(
@@ -70,31 +104,35 @@ def insert_dd(
         (routed, with scheduling information).
     target :
         Qiskit ``Target`` for the backend (provides gate durations).
+        It is not modified: if it has no ``delay`` instruction, a copy
+        with one added is used for scheduling.
     backend_props :
         Optional calibration data.  When provided, qubits with short
         T2 get XY4 sequences instead of simple XX for better
         decoherence suppression.
     dd_type :
-        Default DD sequence type: ``"XX"`` or ``"XY4"``.
+        Default DD sequence type: ``"XX"`` or ``"XY4"``.  On a target
+        with no native ``y`` gate, XY4 is inserted as ``x`` and ``rz(pi)``
+        gates (each Y pulse is ``rz(pi)`` followed by ``x``).
 
     Returns
     -------
     QuantumCircuit
         The circuit with DD sequences inserted in idle periods.
     """
-    from qiskit.circuit.library import XGate, YGate
     from qiskit.transpiler import PassManager as QiskitPM
     from qiskit.transpiler.passes import (
         ALAPScheduleAnalysis,
         PadDynamicalDecoupling,
     )
 
-    # Build DD sequence
-    dd_sequence = [XGate(), YGate(), XGate(), YGate()] if dd_type == "XY4" else [XGate(), XGate()]
-
     try:
-        # Ensure the target supports delay (required for DD padding)
-        _ensure_delay_supported(target)
+        # Ensure the target supports delay (required for DD padding).  This
+        # works on a copy when delay has to be added.
+        target = _ensure_delay_supported(target)
+
+        # Build the DD sequence from gates the target has
+        dd_sequence, spacing = _build_dd_sequence(dd_type, target)
 
         # Schedule the circuit first (required for DD)
         dd_pm = QiskitPM(
@@ -103,6 +141,7 @@ def insert_dd(
                 PadDynamicalDecoupling(
                     target=target,
                     dd_sequence=dd_sequence,
+                    spacing=spacing,
                 ),
             ]
         )

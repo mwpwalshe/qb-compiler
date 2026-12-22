@@ -6,8 +6,10 @@ Wraps qb-compiler optimisation passes as Qiskit
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
 
+from qiskit.exceptions import QiskitError
 from qiskit.transpiler.basepasses import TransformationPass
 
 if TYPE_CHECKING:
@@ -96,16 +98,20 @@ class QBGateCancellation(TransformationPass):
 class QBGateDecomposition(TransformationPass):
     """Qiskit transformation pass for basis gate decomposition.
 
-    Decomposes gates not in the target basis set into sequences of
-    basis gates.  This is a simplified version that handles common
-    decompositions; for full decomposition, use Qiskit's built-in
-    :class:`BasisTranslator`.
+    Rewrites every gate that is not in the target basis into basis gates,
+    using Qiskit's equivalence library and, for gates the library does not
+    know, the gate's own ``definition``.  Gates inside control-flow blocks
+    are rewritten too.  Measurements, resets, delays and barriers are left
+    as they are.
+
+    A gate with no route to the basis (an opaque gate with no definition,
+    for example) is left unchanged and a ``UserWarning`` names it.
 
     Parameters
     ----------
     target_basis:
         Set of allowed gate names in the target basis.  Gates not in
-        this set will be decomposed if a decomposition rule exists.
+        this set are decomposed.
     """
 
     def __init__(self, *, target_basis: set[str] | None = None) -> None:
@@ -115,32 +121,65 @@ class QBGateDecomposition(TransformationPass):
     def run(self, dag: DAGCircuit) -> DAGCircuit:
         """Decompose non-basis gates in the DAG.
 
-        Currently delegates to Qiskit's built-in decomposition for
-        gates that have a ``definition`` property.  Gates without a
-        definition that are not in the target basis are left unchanged
-        with a warning.
-
-        Returns the (potentially modified) DAG.
+        Returns the rewritten DAG.  The result is equal to the input as a
+        unitary, global phase included.
         """
-        import logging
+        basis = set(self._target_basis)
+        try:
+            return _translate(dag, basis)
+        except QiskitError as exc:
+            # Something in the circuit cannot be expressed in the basis. Find
+            # which gate names, keep those, and translate the rest.
+            kept = sorted(_untranslatable_names(dag, basis))
+            if not kept:
+                raise exc
+        warnings.warn(
+            f"QBGateDecomposition: no decomposition into {sorted(basis)} for "
+            f"{', '.join(kept)}; left unchanged",
+            UserWarning,
+            stacklevel=2,
+        )
+        return _translate(dag, basis | set(kept))
 
-        logger = logging.getLogger(__name__)
 
-        nodes_to_decompose = []
-        for node in dag.op_nodes():
-            if node.op.name not in self._target_basis:
-                nodes_to_decompose.append(node)
+def _translate(dag: DAGCircuit, basis: set[str]) -> DAGCircuit:
+    """Rewrite *dag* into *basis*; raises ``QiskitError`` when that is impossible."""
+    from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
+    from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
+    from qiskit.transpiler.passes import BasisTranslator, UnrollCustomDefinitions
 
-        for node in nodes_to_decompose:
-            if hasattr(node.op, "definition") and node.op.definition is not None:
-                from qiskit.converters import circuit_to_dag
+    # Control-flow operations stay; the gates inside their blocks are rewritten.
+    names = sorted(basis | set(CONTROL_FLOW_OP_NAMES))
+    # Gates the library has no rule for are first opened up to their definition.
+    dag = UnrollCustomDefinitions(SessionEquivalenceLibrary, names).run(dag)
+    return BasisTranslator(SessionEquivalenceLibrary, names).run(dag)
 
-                sub_dag = circuit_to_dag(node.op.definition)
-                dag.substitute_node_with_dag(node, sub_dag)
-            else:
-                logger.debug(
-                    "QBGateDecomposition: no decomposition for %s, keeping as-is",
-                    node.op.name,
-                )
 
-        return dag
+def _untranslatable_names(dag: DAGCircuit, basis: set[str]) -> set[str]:
+    """Names of the gates in *dag*, control-flow bodies included, with no route to *basis*."""
+    from qiskit.converters import circuit_to_dag
+    from qiskit.dagcircuit import DAGCircuit as DagCircuit
+
+    stuck: set[str] = set()
+    checked: set[str] = set()
+    pending = [dag]
+    while pending:
+        current = pending.pop()
+        for node in current.op_nodes():
+            blocks = getattr(node.op, "blocks", None)
+            if blocks:
+                pending.extend(circuit_to_dag(block) for block in blocks)
+                continue
+            name = node.op.name
+            if name in basis or name in checked or getattr(node.op, "_directive", False):
+                continue
+            checked.add(name)
+            single = DagCircuit()
+            single.add_qubits(list(node.qargs))
+            single.add_clbits(list(node.cargs))
+            single.apply_operation_back(node.op, node.qargs, node.cargs)
+            try:
+                _translate(single, basis)
+            except QiskitError:
+                stuck.add(name)
+    return stuck

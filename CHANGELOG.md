@@ -69,6 +69,84 @@ FIXED
 - 1 bit conditions   on Qiskit 2 a condition on a one bit register, the
                      form if(c==1) takes in OpenQASM 2, was refused as if it
                      were a wider register.
+- bad edges          the mapper read any two qubit error above 2% as exactly
+                     2%, so an edge measured at 90% scored like one at 2.5%
+                     and could be chosen. the recorded rate is used now. the
+                     fidelity_optimal strategy had the same ceiling at 1.9%
+                     and the noise model had one at 0.5% for single qubit
+                     gates; both are gone. layouts change on any snapshot
+                     that holds such an edge.
+- zero is a value    a T1, T2 or readout error reported as 0 was read as
+                     missing and given the default, in the mapper and in the
+                     Qiskit layout plugin. a dead qubit could win. zero is
+                     now used as reported, and a value that really is
+                     missing ranks behind every measured one.
+- layout search      the Qiskit layout plugin stopped after 256 placements
+                     in search order and missed the best region of a large
+                     device. it now covers the device up to a work budget
+                     and logs a warning when the budget cuts it short.
+- top ranked layout  CalibrationMapper.transform() could apply a layout
+                     other than the best scoring one when some qubits had no
+                     two qubit gate, and it discarded a Qiskit seed layout
+                     that used the same qubits in a different arrangement.
+- three qubit gates  the layout search, ConnectivityCheck and the fidelity
+                     estimates looked at the first two qubits of a gate
+                     only. ccx(0,1,5) passed the connectivity check on a
+                     0-1-2 line, and one Toffoli was rated better than one
+                     CX. all operands count now, and a Toffoli is charged as
+                     the six two qubit gates it becomes.
+- barriers           counted as a layer of depth, as a gate and as a two
+                     qubit gate, in the compiler circuit, the IR circuit and
+                     the Qiskit analysis passes, and reached the plugin's
+                     layout search as an interaction. depth now matches
+                     Qiskit's depth(), and idle decoherence is no longer
+                     charged to qubits a barrier made look idle.
+- too many qubits    compiling a circuit wider than the backend returned a
+                     result with no layout. it raises InvalidCircuitError.
+- X and Y gates      cost nothing in the routed fidelity estimate, so 501 X
+                     gates scored 1.0. they are charged like any single
+                     qubit gate.
+- calibration age    through a provider, a snapshot with no timestamp or a
+                     synthetic one was reported with a measured age. it is
+                     reported as unknown, as it already was without the
+                     provider.
+- provider qubits    a snapshot loaded through a provider was rejected as
+                     too small when a qubit appeared only in gate entries.
+- H CX H             CircuitSimplifier rewrote H(t) CX(c,t) H(t) as CX(t,c).
+                     it is CZ(c,t). it also moved a gate on the control
+                     across the two qubit gate, and could cancel an X pair
+                     across it.
+- controlled rotations CommutationOptimizer deleted a crx, cry or crz pair
+                     that summed to 2 pi. the period is 4 pi; at 2 pi the
+                     pair is a Z on the control.
+- XY4 decoupling     inserted nothing on a target with no native y gate,
+                     which is every rz, sx, x device, and the automatic
+                     choice did the same whenever it picked XY4. each Y
+                     pulse is now written as rz(pi) and x. insert_dd also
+                     added a delay instruction to the caller's Target; it
+                     works on a copy.
+- routers            NoiseAwareRouter and CorrelatedErrorRouter raised
+                     IndexError when a route left the circuit's register,
+                     chose a path without weighting a SWAP as three gates,
+                     and did not report the permutation their SWAPs leave
+                     behind. they now widen the register when needed, pick
+                     the cheaper path, and return final_layout in the pass
+                     metadata.
+- error correlation  TemporalCorrelationAnalyzer lined readings up by
+                     position, so one missing reading turned a correlated
+                     pair into an anti correlated one, and it read the two
+                     directions of one gate as a time series.
+- budget_aware       ignored the per task fee and accepted jobs over
+                     budget: 0.40 dollars of work on a 0.10 dollar budget.
+                     the fee is counted, and a budget below the fee alone
+                     raises BudgetExceededError.
+- QBGateDecomposition opened each gate one level and stopped, leaving gates
+                     outside the basis. it now translates all the way and
+                     warns about a gate it cannot translate.
+- QBCalibrationPass  scoring a Target ignored T1 and T2 and took the best N
+                     qubits whether or not they were coupled.
+- QBPassManager      an empty coupling map raised TypeError.
+- qb_depth_by_type   was a gate count per name, not a depth.
 - verify records     the 0.9 notes said ideal simulator runs were tagged and
                      left out of accuracy_summary. the tag was never
                      written, so every simulator run counted as hardware
@@ -162,6 +240,18 @@ FIXED
                      fixed pass. passmanager() has a separate open fault in
                      how it sets the layout, not fixed here.
 CHANGED
+- ionq, iqm, quantinuum through Qiskit  passmanager(name), qb_transpile and
+                     QBPassManager raised Qiskit's own ValueError about
+                     non standard gates for these backends. they now raise
+                     QiskitBasisNotSupportedError, which says what to do
+                     instead and is still a ValueError.
+- fidelity numbers   estimated_fidelity is lower than in 0.14.0 for circuits
+                     with gates on three or more qubits, and for routed
+                     circuits with X or Y gates. depth and gate counts are
+                     lower for circuits with barriers.
+- layout search time the wider search can take seconds on a large device
+                     with a long chain: 1.4 s for 20 qubits on a 115 qubit
+                     heavy hex here. small circuits are unaffected.
 - SECURITY.md        named 0.1.x as the supported version and pointed
                      advisories at a repository that is not this one. both
                      corrected.
@@ -183,6 +273,8 @@ CHANGED
 - cancellation docs  the QBGateCancellation docstring said it merged rotation
                      gates. it never did and now says so.
 ADDED
+- final_layout       both routers report where each circuit qubit ends up.
+- QiskitBasisNotSupportedError  in qb_compiler.qiskit_plugin.
 - qubit_order        from_cirq(circuit, qubit_order=...) and
                      from_pennylane(tape, wire_order=...) fix the qubit
                      numbering. without it both readers keep only the

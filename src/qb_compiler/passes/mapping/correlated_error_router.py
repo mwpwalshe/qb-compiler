@@ -4,6 +4,9 @@ Extends the standard noise-aware routing strategy: when per-pair correlation
 weights are supplied as input, the flagged pairs are penalised during routing.
 When no correlation data is available, it falls back to standard error-weighted
 routing.
+
+Path cost, register width and the reported ``final_layout`` follow
+:mod:`qb_compiler.passes.mapping.noise_aware_router`.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import rustworkx as rx
 from qb_compiler.ir.circuit import QBCircuit
 from qb_compiler.ir.operations import QBBarrier, QBGate, QBMeasure
 from qb_compiler.passes.base import PassResult, TransformationPass
+from qb_compiler.passes.mapping.noise_aware_router import _lowest_cost_path, _trim_register
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -46,6 +50,13 @@ class CorrelatedErrorRouter(TransformationPass):
         Correlation values below this threshold are ignored.
     default_error :
         Fallback gate error for edges not in *gate_errors*.
+
+    Notes
+    -----
+    The routed circuit is permuted by the inserted SWAPs.  The pass reports
+    the permutation as ``final_layout`` in ``PassResult.metadata`` and in
+    the context: ``final_layout[q]`` is the physical qubit that holds the
+    state of circuit qubit ``q`` at the end.
     """
 
     def __init__(
@@ -77,11 +88,15 @@ class CorrelatedErrorRouter(TransformationPass):
         return "correlated_error_router"
 
     def transform(self, circuit: QBCircuit, context: dict) -> PassResult:
-        log_to_phys = list(range(circuit.n_qubits))
-        phys_to_log = list(range(circuit.n_qubits))
+        # Route on a register that covers the whole device: a path may pass
+        # through device qubits the circuit does not use.
+        n_register = max(circuit.n_qubits, max(self._qubit_to_node, default=-1) + 1)
+
+        log_to_phys = list(range(n_register))
+        phys_to_log = list(range(n_register))
 
         routed = QBCircuit(
-            n_qubits=circuit.n_qubits,
+            n_qubits=n_register,
             n_clbits=circuit.n_clbits,
             name=circuit.name,
         )
@@ -157,9 +172,17 @@ class CorrelatedErrorRouter(TransformationPass):
                         )
                     )
 
+        # Keep the input width unless a route used a qubit beyond it.
+        routed = _trim_register(routed, circuit.n_qubits)
+
+        # Where each qubit's state ends up.  Qubits past the trimmed width
+        # were never swapped, so this is a permutation of the register.
+        final_layout = {q: log_to_phys[q] for q in range(routed.n_qubits)}
+
         context["swaps_inserted"] = swaps_inserted
         context["routing_fidelity_cost"] = total_fidelity_cost
         context["correlation_aware"] = bool(self._correlations)
+        context["final_layout"] = dict(final_layout)
 
         modified = swaps_inserted > 0
         return PassResult(
@@ -168,6 +191,7 @@ class CorrelatedErrorRouter(TransformationPass):
                 "swaps_inserted": swaps_inserted,
                 "routing_fidelity_cost": round(total_fidelity_cost, 8),
                 "correlation_aware": bool(self._correlations),
+                "final_layout": dict(final_layout),
             },
             modified=modified,
         )
@@ -226,18 +250,9 @@ class CorrelatedErrorRouter(TransformationPass):
         return q1 in self._adjacency.get(q0, set())
 
     def _shortest_path(self, source: int, target: int) -> list[int]:
-        src_node = self._qubit_to_node[source]
-        tgt_node = self._qubit_to_node[target]
-
-        paths = rx.dijkstra_shortest_paths(self._graph, src_node, target=tgt_node, weight_fn=float)
-
-        if tgt_node not in paths:
-            raise ValueError(
-                f"No path between physical qubit {source} and {target} in the coupling graph"
-            )
-
-        node_path = paths[tgt_node]
-        return [self._node_to_qubit[nid] for nid in node_path]
+        return _lowest_cost_path(
+            self._graph, self._qubit_to_node, self._node_to_qubit, source, target
+        )
 
     @staticmethod
     def _emit_swap(circuit: QBCircuit, q0: int, q1: int) -> None:

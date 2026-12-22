@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from qb_compiler.cost.pricing import cost_per_shot
+from qb_compiler.cost.pricing import cost_per_shot, get_pricing
 from qb_compiler.exceptions import BudgetExceededError
 from qb_compiler.strategies.base import CompilationStrategy, PassConfig, PassManager
 
@@ -23,9 +23,11 @@ class BudgetAwareStrategy(CompilationStrategy):
     """Compilation strategy that respects a USD budget constraint.
 
     Builds a fidelity-focused pass pipeline, but first validates that
-    the target backend and requested shots fit within the budget.  If
-    the cost exceeds the budget, the strategy attempts to reduce shots
-    to fit.  If even a single shot exceeds the budget, a
+    the target backend and requested shots fit within the budget.  The
+    cost of a job is the per-shot price times the shots plus the
+    backend's flat per-task fee, where it has one (0.30 USD on Amazon
+    Braket).  If the cost exceeds the budget, the strategy attempts to
+    reduce shots to fit.  If even a single shot exceeds the budget, a
     :class:`BudgetExceededError` is raised.
 
     Parameters
@@ -66,14 +68,26 @@ class BudgetAwareStrategy(CompilationStrategy):
         # ── Budget validation ─────────────────────────────────────────
         if config.backend is not None:
             cps = self._resolve_cost_per_shot(config.backend)
-            estimated_cost = cps * self._requested_shots
+            task_fee = self._resolve_cost_per_task(config.backend)
 
-            if estimated_cost > self._budget_usd:
-                # Try to reduce shots to fit within budget
-                max_affordable = int(self._budget_usd / cps) if cps > 0 else self._requested_shots
+            def job_cost(shots: int) -> float:
+                return cps * shots + task_fee
+
+            if job_cost(self._requested_shots) > self._budget_usd:
+                # Try to reduce shots to fit within budget. The task fee is
+                # paid once whatever the shot count, so it comes off first.
+                if cps > 0:
+                    max_affordable = int((self._budget_usd - task_fee) / cps)
+                    # Guard the division's rounding in both directions.
+                    while max_affordable >= 1 and job_cost(max_affordable) > self._budget_usd:
+                        max_affordable -= 1
+                    while job_cost(max_affordable + 1) <= self._budget_usd:
+                        max_affordable += 1
+                else:
+                    max_affordable = 0  # the fee alone is over budget
                 if max_affordable < 1:
                     raise BudgetExceededError(
-                        estimated_usd=cps,
+                        estimated_usd=job_cost(1),
                         budget_usd=self._budget_usd,
                         shots=1,
                     )
@@ -191,3 +205,9 @@ class BudgetAwareStrategy(CompilationStrategy):
             return cost_per_shot(backend)
         except KeyError:
             return 0.0
+
+    @staticmethod
+    def _resolve_cost_per_task(backend: str) -> float:
+        """Look up the flat per-task fee, returning 0.0 for unknown backends."""
+        pricing = get_pricing(backend)
+        return pricing.cost_per_task_usd if pricing is not None else 0.0

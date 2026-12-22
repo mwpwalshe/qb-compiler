@@ -30,11 +30,76 @@ from qiskit.transpiler.basepasses import AnalysisPass
 from qiskit.transpiler.layout import Layout
 
 from qb_compiler.config import BACKEND_CONFIGS
+from qb_compiler.exceptions import BackendNotSupportedError, QBCompilerError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from qiskit.circuit import QuantumCircuit
 
 logger = logging.getLogger(__name__)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Basis gates Qiskit can target by name
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class QiskitBasisNotSupportedError(BackendNotSupportedError, ValueError):
+    """Raised when a backend's native gates cannot be targeted by gate name.
+
+    Qiskit only accepts its own standard gates through a list of gate names.
+    A backend whose native set has other gates (IonQ ``gpi``/``gpi2``/``ms``,
+    IQM ``prx``, Quantinuum ``u1q``/``zz``) needs a ``Target`` that defines
+    them, which the name-based entry points here do not build.
+
+    Also a ``ValueError``, which is what Qiskit raised for the same input
+    before this check existed.
+    """
+
+    def __init__(self, backend: str | None, non_standard: list[str]) -> None:
+        self.backend = backend or "backend"
+        self.available = sorted(
+            name
+            for name, spec in BACKEND_CONFIGS.items()
+            if not _non_standard_gates(spec.basis_gates)
+        )
+        self.non_standard = list(non_standard)
+        gates = ", ".join(self.non_standard)
+        subject = f"Backend '{backend}'" if backend else "This basis"
+        QBCompilerError.__init__(
+            self,
+            f"{subject} is not supported through the Qiskit entry points: its native "
+            f"gates ({gates}) are not standard Qiskit gates, and Qiskit cannot translate "
+            f"a circuit into gates it only knows by name. Build the pass manager from "
+            f"the vendor's Qiskit backend object, or from a Target that defines these "
+            f"gates, with qb_compiler.passmanager(backend_or_target). "
+            f"Backend names that do work here: {', '.join(self.available)}.",
+        )
+
+
+def _non_standard_gates(basis_gates: Iterable[str] | None) -> list[str]:
+    """Names in *basis_gates* that Qiskit will not accept as a basis by name."""
+    if not basis_gates:
+        return []
+    from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
+    from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
+
+    known = set(get_standard_gate_name_mapping()) | {"measure", "delay", "reset"}
+    known |= set(CONTROL_FLOW_OP_NAMES)
+    return [g for g in basis_gates if g not in known]
+
+
+def _require_qiskit_basis(basis_gates: Iterable[str] | None, backend: str | None = None) -> None:
+    """Raise :class:`QiskitBasisNotSupportedError` for a basis Qiskit rejects.
+
+    Called before any pass manager is built, so the caller gets one error
+    that names the backend and says what to use instead. No other basis is
+    substituted.
+    """
+    non_standard = _non_standard_gates(basis_gates)
+    if non_standard:
+        raise QiskitBasisNotSupportedError(backend, non_standard)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -42,7 +107,28 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════════════
 
 
-def _score_qubit(qubit_data: dict[str, Any]) -> float:
+# What a qubit is scored with when the snapshot says nothing for a field.
+_MISSING_DEFAULTS: dict[str, float] = {
+    "t1_us": 50.0,
+    "t2_us": 25.0,
+    "readout_error": 0.05,
+    "gate_error_2q": 0.01,
+    "gate_error_1q": 0.001,
+}
+# Score of a coupling-map edge with no two-qubit gate error in the snapshot.
+_MISSING_EDGE_ERROR = 0.01
+# A missing value is scored this much worse than the worst value the snapshot
+# reports for the same field, so that it ranks behind every measured one.
+_MISSING_MARGIN = 1.01
+
+
+def _behind_worst_error(fixed: float, reported: Iterable[float]) -> float:
+    """Error to assume for a missing value, given the errors that were reported."""
+    worst = max(reported, default=0.0)
+    return max(fixed, min(1.0, worst * _MISSING_MARGIN))
+
+
+def _score_qubit(qubit_data: dict[str, Any], defaults: dict[str, float] | None = None) -> float:
     """Score a physical qubit: *lower* is better.
 
     Combines T1, T2, readout error, and gate errors into a single quality
@@ -56,8 +142,11 @@ def _score_qubit(qubit_data: dict[str, Any]) -> float:
     on IBM Fez. v0.5.1 separates the tracks; weights tuned empirically against
     ``experiments/qb_compiler_v0_5_benchmarks/bench_layout_quality.py``.
 
-    Missing values fall through to pessimistic defaults so qubits with
-    incomplete calibration are deprioritised. Backward-compatible with the
+    Missing values (``None`` or an absent key) fall through to pessimistic
+    defaults so qubits with incomplete calibration are deprioritised;
+    *defaults* overrides those per key. A reported zero is a value, not a
+    missing one: a readout error of 0.0 scores as 0.0, and a T1 or T2 of 0
+    scores as the worst coherence there is. Backward-compatible with the
     legacy ``gate_error`` key (treated as 2-qubit) for v0.4-fixture inputs.
 
     Score formula (v0.5.1)::
@@ -84,9 +173,15 @@ def _score_qubit(qubit_data: dict[str, Any]) -> float:
     w_2q = 0.40
     w_1q = 0.00
 
-    t1 = qubit_data.get("t1_us") or 50.0
-    t2 = qubit_data.get("t2_us") or 25.0
-    readout_err = qubit_data.get("readout_error") or 0.05
+    missing = {**_MISSING_DEFAULTS, **(defaults or {})}
+
+    def _value(key: str) -> float:
+        value = qubit_data.get(key)
+        return missing[key] if value is None else float(value)
+
+    t1 = _value("t1_us")
+    t2 = _value("t2_us")
+    readout_err = _value("readout_error")
 
     # Backward compat: if caller passes legacy "gate_error" (single track,
     # v0.5.0 interface), treat it as a 2-qubit signal because that's what the
@@ -96,11 +191,12 @@ def _score_qubit(qubit_data: dict[str, Any]) -> float:
     if err_2q is None and "gate_error" in qubit_data:
         err_2q = qubit_data.get("gate_error")
     if err_2q is None:
-        err_2q = 0.01
+        err_2q = missing["gate_error_2q"]
     if err_1q is None:
-        err_1q = 0.001
+        err_1q = missing["gate_error_1q"]
 
-    # Normalise T1/T2 into error-like quantities (larger T → smaller contribution)
+    # Normalise T1/T2 into error-like quantities (larger T → smaller contribution).
+    # Anything at or below 1 us, zero included, takes the full penalty.
     t1_contribution = 1.0 / max(t1, 1.0)
     t2_contribution = 1.0 / max(t2, 1.0)
 
@@ -342,15 +438,16 @@ def _build_qubit_scores(cal_data: dict) -> dict[int, float]:
             for q in qubits:
                 gate_errors_2q.setdefault(q, []).append(err)
 
-    scores: dict[int, float] = {}
+    per_qubit: dict[int, dict[str, float | None]] = {}
     for qp in qubit_props:
         qid = qp["qubit"]
         err_01 = qp.get("readout_error_0to1")
         err_10 = qp.get("readout_error_1to0")
+        ro_err = qp.get("readout_error")
         if err_01 is not None and err_10 is not None:
             ro_err = (err_01 + err_10) / 2.0
-        else:
-            ro_err = err_01 or err_10 or qp.get("readout_error") or None
+        elif ro_err is None:
+            ro_err = err_01 if err_01 is not None else err_10
 
         avg_2q = None
         if gate_errors_2q.get(qid):
@@ -359,16 +456,189 @@ def _build_qubit_scores(cal_data: dict) -> dict[int, float]:
         if gate_errors_1q.get(qid):
             avg_1q = sum(gate_errors_1q[qid]) / len(gate_errors_1q[qid])
 
-        scores[qid] = _score_qubit(
-            {
-                "t1_us": qp.get("T1"),
-                "t2_us": qp.get("T2"),
-                "readout_error": ro_err,
-                "gate_error_2q": avg_2q,
-                "gate_error_1q": avg_1q,
-            }
+        per_qubit[qid] = {
+            "t1_us": qp.get("T1"),
+            "t2_us": qp.get("T2"),
+            "readout_error": ro_err,
+            "gate_error_2q": avg_2q,
+            "gate_error_1q": avg_1q,
+        }
+
+    defaults = _missing_value_defaults(per_qubit.values())
+    return {qid: _score_qubit(data, defaults) for qid, data in per_qubit.items()}
+
+
+def _missing_value_defaults(rows: Iterable[dict[str, float | None]]) -> dict[str, float]:
+    """Defaults for fields a qubit does not report, given the rest of the snapshot.
+
+    A missing value takes the fixed default or a value just behind the worst
+    any other qubit reports for that field, whichever is worse. That way a
+    qubit with no data is never scored ahead of one that was measured.
+    """
+    rows = list(rows)
+    defaults = dict(_MISSING_DEFAULTS)
+    for key, fixed in _MISSING_DEFAULTS.items():
+        reported = [float(v) for v in (row.get(key) for row in rows) if v is not None]
+        if key in ("t1_us", "t2_us"):
+            # Shorter is worse. A zero marks a dead qubit, not a typical one.
+            alive = [v for v in reported if v > 0.0]
+            if alive:
+                defaults[key] = min(fixed, min(alive) / _MISSING_MARGIN)
+        else:
+            defaults[key] = _behind_worst_error(fixed, reported)
+    return defaults
+
+
+def _edge_errors(gate_properties: Iterable[dict[str, Any]]) -> dict[tuple[int, int], float]:
+    """Two-qubit gate error per undirected edge: the better of the two directions."""
+    edge_err: dict[tuple[int, int], float] = {}
+    for gp in gate_properties:
+        qubits = gp.get("qubits", [])
+        if len(qubits) != 2:
+            continue
+        err = (gp.get("parameters") or {}).get("gate_error")
+        if err is None:
+            continue
+        a, b = sorted((int(qubits[0]), int(qubits[1])))
+        edge_err[(a, b)] = min(edge_err.get((a, b), float("inf")), float(err))
+    return edge_err
+
+
+def _two_qubit_interactions(dag: Any) -> dict[tuple[int, int], int]:
+    """Count the two-qubit gates between each pair of virtual qubits in *dag*.
+
+    Barriers and other directives are skipped: they span qubits without
+    coupling them, so they place no demand on the layout.
+    """
+    interactions: dict[tuple[int, int], int] = {}
+    for node in dag.op_nodes():
+        if getattr(node.op, "_directive", False) or len(node.qargs) != 2:
+            continue
+        a, b = sorted(dag.find_bit(q).index for q in node.qargs)
+        interactions[(a, b)] = interactions.get((a, b), 0) + 1
+    return interactions
+
+
+# Upper bound on the work one layout search does, counted as candidate
+# layouts times the qubits and gate pairs scored for each. Every embedding of
+# a small circuit fits well inside it on a device of a few hundred qubits.
+_VF2_WORK_BUDGET = 2_000_000
+
+
+def _best_embedding(
+    n_virtual: int,
+    interactions: dict[tuple[int, int], int],
+    coupling: Iterable[Any],
+    scores: dict[int, float],
+    edge_err: dict[tuple[int, int], float],
+) -> list[int] | None:
+    """Best-scoring placement of the interaction graph on the coupling map.
+
+    Enumerates the ways the circuit's two-qubit interaction graph fits on the
+    device (``rustworkx.vf2_mapping``) and scores each as the sum of its
+    qubit scores plus, for every interacting pair, the edge's two-qubit error
+    times the number of gates on it. Returns the physical qubit for each
+    virtual qubit, or ``None`` when there is nothing to place: no coupling
+    map, no two-qubit gates, no embedding, or no rustworkx.
+
+    The search covers every embedding unless there are more than
+    ``_VF2_WORK_BUDGET`` allows, in which case it stops there, logs a
+    warning, and returns the best one seen.
+    """
+    try:
+        import rustworkx as rx
+    except ImportError:
+        return None
+
+    # Undirected device edges, each once, in the order the coupling map lists them.
+    edges = list(
+        dict.fromkeys((min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1]))) for e in coupling)
+    )
+    if not edges or not interactions:
+        return None
+
+    nodes = sorted({q for edge in edges for q in edge})
+    node_to_idx = {q: i for i, q in enumerate(nodes)}
+    device = rx.PyGraph()
+    device.add_nodes_from(nodes)
+    for a, b in edges:
+        device.add_edge(node_to_idx[a], node_to_idx[b], None)
+
+    circuit_graph = rx.PyGraph()
+    circuit_graph.add_nodes_from(list(range(n_virtual)))
+    for a, b in interactions:
+        circuit_graph.add_edge(a, b, None)
+
+    # An edge the snapshot has no error for is scored behind the worst edge
+    # it does report.
+    missing_edge = _behind_worst_error(_MISSING_EDGE_ERROR, edge_err.values())
+
+    # rustworkx convention: vf2_mapping(big, small, subgraph=True) yields
+    # {big_node_idx: small_node_idx}. The device is "big", the circuit "small".
+    try:
+        mappings = rx.vf2_mapping(
+            device,
+            circuit_graph,
+            subgraph=True,
+            induced=False,
+            id_order=False,
         )
-    return scores
+    except Exception:
+        return None
+
+    max_inspect = max(256, _VF2_WORK_BUDGET // (n_virtual + len(interactions)))
+    best_score = float("inf")
+    best_layout: list[int] | None = None
+    exhausted = True
+    for n_inspected, m in enumerate(mappings, start=1):
+        if n_inspected > max_inspect:
+            exhausted = False
+            break
+        inv = {circuit_v: device_node_idx for device_node_idx, circuit_v in m.items()}
+        phys = [nodes[inv[v]] for v in range(n_virtual)]
+        score = sum(scores.get(p, 1.0) for p in phys)
+        for (la, lb), count in interactions.items():
+            pa, pb = sorted((phys[la], phys[lb]))
+            score += edge_err.get((pa, pb), missing_edge) * count
+        if score < best_score:
+            best_score = score
+            best_layout = phys
+
+    if not exhausted:
+        logger.warning(
+            "calibration layout: stopped after %d candidate placements of a %d-qubit "
+            "circuit; the layout is the best of those, not of every placement on the device",
+            max_inspect,
+            n_virtual,
+        )
+    return best_layout
+
+
+def _choose_physical_qubits(
+    dag: Any,
+    scores: dict[int, float],
+    coupling: Iterable[Any],
+    edge_err: dict[tuple[int, int], float],
+) -> tuple[list[int], bool]:
+    """Physical qubit for each virtual qubit of *dag*, and whether it was embedded.
+
+    Uses :func:`_best_embedding` when the circuit's interaction graph fits on
+    the device. Otherwise takes the best-scoring qubits without regard to
+    which of them are coupled, staying inside one connected piece of the
+    device when it is big enough: a qubit with no couplers cannot be routed
+    to. The caller checks that *scores* covers the circuit.
+    """
+    n_virtual = dag.num_qubits()
+    coupling = list(coupling)
+    embedded = _best_embedding(n_virtual, _two_qubit_interactions(dag), coupling, scores, edge_err)
+    if embedded is not None:
+        return embedded, True
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1])
+    connected = _largest_connected_component(coupling)
+    if len(connected) >= n_virtual:
+        ranked = [(qid, score) for qid, score in ranked if qid in connected]
+    return [qid for qid, _ in ranked[:n_virtual]], False
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -496,26 +766,19 @@ class QBCalibrationLayout(AnalysisPass):
             )
             return
 
-        # Try connectivity-aware VF2 search. Falls through to topology-blind
-        # selection on any failure (missing rustworkx, no isomorphism, etc.).
-        layout_phys = self._vf2_calibration_aware(dag, n_virtual)
-        if layout_phys is None:
-            ranked = sorted(self._scores.items(), key=lambda kv: kv[1])
-            # Stay inside one connected piece of the device when it is big
-            # enough: a qubit with no couplers cannot be routed to.
-            connected = _largest_connected_component(self._cal_data.get("coupling_map") or [])
-            if len(connected) >= n_virtual:
-                ranked = [(qid, score) for qid, score in ranked if qid in connected]
-            layout_phys = [qid for qid, _ in ranked[:n_virtual]]
+        coupling = self._cal_data.get("coupling_map") or []
+        edge_err = _edge_errors(self._cal_data.get("gate_properties", []))
+        layout_phys, embedded = _choose_physical_qubits(dag, self._scores, coupling, edge_err)
+        if embedded:
             logger.info(
-                "QBCalibrationLayout: VF2 didn't find an isomorphism: falling "
-                "back to topology-blind top-%d. Layout: %s",
-                n_virtual,
+                "QBCalibrationLayout: VF2 calibration-aware layout: %s",
                 layout_phys,
             )
         else:
             logger.info(
-                "QBCalibrationLayout: VF2 calibration-aware layout: %s",
+                "QBCalibrationLayout: VF2 didn't find an isomorphism: falling "
+                "back to topology-blind top-%d. Layout: %s",
+                n_virtual,
                 layout_phys,
             )
 
@@ -524,102 +787,13 @@ class QBCalibrationLayout(AnalysisPass):
 
     def _vf2_calibration_aware(self, dag: Any, n_virtual: int) -> list[int] | None:
         """VF2-based connectivity-aware layout selection. Returns None on failure."""
-        try:
-            import rustworkx as rx
-        except ImportError:
-            return None
-
-        coupling = self._cal_data.get("coupling_map") or []
-        if not coupling:
-            return None
-
-        # Build per-edge 2q gate error map (best across both directions)
-        edge_err: dict[tuple[int, int], float] = {}
-        for gp in self._cal_data.get("gate_properties", []):
-            qubits = gp.get("qubits", [])
-            if len(qubits) != 2:
-                continue
-            err = (gp.get("parameters") or {}).get("gate_error")
-            if err is None:
-                continue
-            a, b = sorted((int(qubits[0]), int(qubits[1])))
-            cur = edge_err.get((a, b), float("inf"))
-            edge_err[(a, b)] = min(cur, float(err))
-
-        # Build the device coupling graph (rustworkx undirected)
-        nodes = sorted({int(q) for edge in coupling for q in edge})
-        node_to_idx = {q: i for i, q in enumerate(nodes)}
-        device = rx.PyGraph()
-        device.add_nodes_from(nodes)
-        seen_edges: set[tuple[int, int]] = set()
-        for edge in coupling:
-            a, b = int(edge[0]), int(edge[1])
-            key = (min(a, b), max(a, b))
-            if key in seen_edges:
-                continue
-            seen_edges.add(key)
-            device.add_edge(node_to_idx[a], node_to_idx[b], None)
-
-        # Build the circuit's 2q interaction graph from the DAG
-        interactions: dict[tuple[int, int], int] = {}
-        for node in dag.op_nodes():
-            qubits = [dag.find_bit(q).index for q in node.qargs]
-            if len(qubits) == 2:
-                a, b = sorted(qubits)
-                interactions[(a, b)] = interactions.get((a, b), 0) + 1
-
-        circuit_graph = rx.PyGraph()
-        circuit_nodes = list(range(n_virtual))
-        circuit_graph.add_nodes_from(circuit_nodes)
-        for (a, b), _ in interactions.items():
-            circuit_graph.add_edge(a, b, None)
-
-        # If circuit has no 2q interactions, fall through to topology-blind
-        # (no connectivity constraint to satisfy)
-        if circuit_graph.num_edges() == 0:
-            return None
-
-        # Enumerate VF2 isomorphisms (subgraph isomorphism, undirected).
-        # rustworkx convention: vf2_mapping(big, small, subgraph=True) returns
-        # mappings {big_node_idx: small_node_idx}. We want to find circuit_graph
-        # as a subgraph of device, so device is "big", circuit is "small".
-        # Limit work; we want the best of a reasonable number of candidates.
-        try:
-            mappings = rx.vf2_mapping(
-                device,
-                circuit_graph,
-                subgraph=True,
-                induced=False,
-                id_order=False,
-            )
-        except Exception:
-            return None
-
-        best_score = float("inf")
-        best_layout: list[int] | None = None
-        max_inspect = 256  # bound runtime
-        for n_inspected, m in enumerate(mappings, start=1):
-            # m: dict[device_node_idx -> circuit_node_idx]. Invert to
-            # circuit_node_idx -> physical qubit (via the nodes lookup).
-            inv = {circuit_v: device_node_idx for device_node_idx, circuit_v in m.items()}
-            phys = [nodes[inv[v]] for v in range(n_virtual)]
-            # Per-qubit score sum
-            score = sum(self._scores.get(p, 1.0) for p in phys)
-            # Per-edge score
-            for (la, lb), count in interactions.items():
-                pa, pb = sorted((phys[la], phys[lb]))
-                edge_e = edge_err.get((pa, pb))
-                if edge_e is None:
-                    score += 0.01 * count  # penalty for missing edge data
-                else:
-                    score += edge_e * count
-            if score < best_score:
-                best_score = score
-                best_layout = phys
-            if n_inspected >= max_inspect:
-                break
-
-        return best_layout
+        return _best_embedding(
+            n_virtual,
+            _two_qubit_interactions(dag),
+            self._cal_data.get("coupling_map") or [],
+            self._scores,
+            _edge_errors(self._cal_data.get("gate_properties", [])),
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -795,6 +969,9 @@ def qb_transpile(
 
     # Resolve backend first so the calibration provider gets the right name.
     basis_gates, backend_coupling, backend_name = _resolve_backend(backend)
+    # Checked here, outside the fallback below: the fallback would hit the
+    # same wall and report it as a Qiskit internals error.
+    _require_qiskit_basis(basis_gates, backend_name)
 
     # Resolve calibration. Provider takes precedence; we materialise its
     # snapshot to a dict so the existing QBCalibrationLayout pass (which

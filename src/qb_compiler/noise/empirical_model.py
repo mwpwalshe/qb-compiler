@@ -117,12 +117,20 @@ class EmpiricalNoiseModel(NoiseModel):
     # ── helpers ──────────────────────────────────────────────────────
 
     def _best_single_qubit_gate_error(self, qubit: int) -> float:
-        """Find the lowest error 1-qubit gate on *qubit*."""
-        best = _DEFAULT_SINGLE_QUBIT_ERROR
-        for (_gtype, gqubits), gp in self._gates.items():
-            if gqubits == (qubit,) and gp.error_rate is not None:
-                best = min(best, gp.error_rate)
-        return best
+        """Find the lowest error 1-qubit gate on *qubit*.
+
+        The default stands in only when nothing was measured. It is not a
+        ceiling: a qubit whose only gate was measured at 40% error scores
+        as 40%, not as the default.
+        """
+        measured = [
+            gp.error_rate
+            for (_gtype, gqubits), gp in self._gates.items()
+            if gqubits == (qubit,) and gp.error_rate is not None
+        ]
+        if not measured:
+            return _DEFAULT_SINGLE_QUBIT_ERROR
+        return min(1.0, max(0.0, min(measured)))
 
     def gate_time_ns(self, gate: str, qubits: tuple[int, ...]) -> float:
         """Gate duration in nanoseconds, or default if unknown."""

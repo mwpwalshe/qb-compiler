@@ -120,7 +120,8 @@ class QBCircuit:
     def depth(self) -> int:
         """Circuit depth computed via a per-qubit occupation array.
 
-        Barriers are respected as synchronisation points.
+        A barrier takes no time and adds no layer, which matches Qiskit's
+        ``depth()``.
         """
         if not self._ops:
             return 0
@@ -132,10 +133,8 @@ class QBCircuit:
                 qubits = op.qubits
             elif isinstance(op, QBMeasure):
                 qubits = (op.qubit,)
-            elif isinstance(op, QBBarrier):
-                qubits = op.qubits
             else:
-                continue  # pragma: no cover
+                continue  # a barrier, or anything else that occupies no layer
 
             if not qubits:
                 continue

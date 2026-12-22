@@ -1,6 +1,6 @@
 """Connectivity check analysis pass.
 
-Checks whether all 2-qubit gates in the circuit operate on physically
+Checks whether all multi-qubit gates in the circuit operate on physically
 connected qubits.  Populates ``context["connectivity_satisfied"]`` and
 ``context["violating_gates"]`` so downstream passes can decide whether
 routing is needed.
@@ -8,6 +8,7 @@ routing is needed.
 
 from __future__ import annotations
 
+from itertools import combinations
 from typing import TYPE_CHECKING
 
 from qb_compiler.ir.operations import QBGate
@@ -20,7 +21,12 @@ if TYPE_CHECKING:
 
 
 class ConnectivityCheck(AnalysisPass):
-    """Check if all 2-qubit gates use connected qubits.
+    """Check if all multi-qubit gates use connected qubits.
+
+    A gate on three or more qubits satisfies the check only if every pair
+    of its qubits is coupled: the standard decompositions of such gates
+    (``ccx``, ``cswap``, ...) put two-qubit gates on every pair, so anything
+    less still needs routing.
 
     Parameters
     ----------
@@ -44,11 +50,11 @@ class ConnectivityCheck(AnalysisPass):
 
         for op in circuit.iter_ops():
             if isinstance(op, QBGate):
-                if op.num_qubits >= 2:
-                    q0, q1 = op.qubits[0], op.qubits[1]
-                    edge = (min(q0, q1), max(q0, q1))
-                    if edge not in self._adjacency:
-                        violating.append(gate_index)
+                if op.num_qubits >= 2 and any(
+                    (min(q0, q1), max(q0, q1)) not in self._adjacency
+                    for q0, q1 in combinations(op.qubits, 2)
+                ):
+                    violating.append(gate_index)
                 gate_index += 1
 
         context["connectivity_satisfied"] = len(violating) == 0

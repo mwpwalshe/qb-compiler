@@ -11,6 +11,9 @@ QBCalibrationLayoutPlugin
 QBCalibrationPass
     Qiskit ``TransformationPass`` that uses live calibration data from a
     ``Backend`` or ``Target`` for layout selection and gate cancellation.
+QiskitBasisNotSupportedError
+    Raised when a backend's native gates are not standard Qiskit gates, so
+    it cannot be targeted through these entry points.
 QBPassManager
     Full pass manager wrapping Qiskit's ``StagedPassManager`` with
     calibration-aware layout.
@@ -30,6 +33,7 @@ from qb_compiler.qiskit_plugin.transpiler_plugin import (
     QBCalibrationLayout,
     QBCalibrationLayoutPlugin,
     QBTranspilerPlugin,
+    QiskitBasisNotSupportedError,
     qb_transpile,
 )
 
@@ -39,5 +43,6 @@ __all__ = [
     "QBCalibrationPass",
     "QBPassManager",
     "QBTranspilerPlugin",
+    "QiskitBasisNotSupportedError",
     "qb_transpile",
 ]
