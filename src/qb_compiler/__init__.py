@@ -271,8 +271,9 @@ def __dir__() -> list[str]:
 def passmanager(backend: object = None, *, optimization_level: int = 2) -> object:
     """Return a Qiskit ``PassManager`` configured for *backend*.
 
-    Convenience factory that builds a Qiskit ``StagedPassManager`` with
-    :class:`QBCalibrationPass` injected into the layout stage.  Accepts
+    Convenience factory that builds a Qiskit ``StagedPassManager`` whose
+    layout stage is :class:`QBCalibrationPass` followed by ancilla allocation
+    and layout application.  Accepts
     a Qiskit ``Backend``, ``Target``, or qb-compiler backend name string.
 
     Parameters
@@ -300,6 +301,7 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
     # the module, not plain global lookups inside a function defined in it.
     from qb_compiler.config import BACKEND_CONFIGS
     from qb_compiler.qiskit_plugin.calibration_pass import QBCalibrationPass
+    from qb_compiler.qiskit_plugin.transpiler_plugin import calibration_layout_stage
 
     target = None
     basis_gates = None
@@ -322,9 +324,9 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
         pm = generate_preset_pass_manager(
             optimization_level=optimization_level,
             target=target,
+            layout_method="trivial",  # the stage is replaced below
         )
-        cal_pass = QBCalibrationPass(backend=backend)
-        pm.layout.append(cal_pass)
+        pm.layout = calibration_layout_stage(QBCalibrationPass(backend=backend), target)
         return pm
 
     if hasattr(backend, "num_qubits") and hasattr(backend, "operation_names"):
@@ -333,9 +335,9 @@ def passmanager(backend: object = None, *, optimization_level: int = 2) -> objec
         pm = generate_preset_pass_manager(
             optimization_level=optimization_level,
             target=target,
+            layout_method="trivial",  # the stage is replaced below
         )
-        cal_pass = QBCalibrationPass(target=target)
-        pm.layout.append(cal_pass)
+        pm.layout = calibration_layout_stage(QBCalibrationPass(target=target), target)
         return pm
 
     # Fallback: no backend

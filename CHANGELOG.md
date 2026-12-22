@@ -35,6 +35,36 @@ FIXED
                      bit, or an if block with an else branch or anything but
                      plain gates inside, is refused with InvalidCircuitError
                      and not guessed at.
+- qb_transpile       the calibration never reached the placement. the layout
+                     was set in a stage that Qiskit's own layout stage then
+                     cleared, so the circuit went wherever Qiskit's default
+                     put it. on a device with two good qubits and three bad
+                     ones it chose the bad ones at every optimisation level.
+                     the layout stage is now replaced with one built around
+                     the calibration layout, and Qiskit's post-routing
+                     re-layout is off when it is in use. the hardware table
+                     in the README was produced with the mapper and
+                     transpile(initial_layout=...), not with qb_transpile,
+                     and does not rest on this.
+- passmanager()      passmanager(backend), passmanager(target) and
+                     QBPassManager appended their layout pass after Qiskit
+                     had already applied a layout. the circuit's layout
+                     attribute then described a different circuit, or
+                     transpiling raised KeyError. the stage is replaced
+                     there too. 600 random circuits through these gave 18
+                     wrong distributions and 181 crashes before, none after.
+- layout plugin      qb_calibration raised TranspilerError when the
+                     calibration covered fewer qubits than the circuit or
+                     carried no qubit data, and when its fallback picked a
+                     qubit with no couplers. it now falls back to a trivial
+                     layout in the first case and stays inside one connected
+                     piece of the device in the second.
+- empty coupling map a calibration provider with no two qubit data replaced
+                     the backend's own coupling map with an empty one, and
+                     qb_transpile failed or panicked. an empty map no longer
+                     replaces anything.
+- global gates       passmanager(target) raised TypeError on a target with a
+                     gate defined on every qubit.
 - schedulers         the ASAP, ALAP and noise aware schedulers ordered
                      operations by qubit only. a gate under a condition could
                      move ahead of the measurement it reads, and two
@@ -100,6 +130,11 @@ CHANGED
 - cancellation docs  the QBGateCancellation docstring said it merged rotation
                      gates. it never did and now says so.
 ADDED
+- calibration_layout_stage  builds a complete Qiskit layout stage around a
+                     pass that sets a layout: the pass, a trivial layout if
+                     it set none, ancilla allocation and layout application.
+                     qb_transpile, QBPassManager, passmanager() and the
+                     registered plugin all use it.
 - equivalence tests  every rewrite rule in these three passes is compared to
                      the gate it replaces as an operator, up to global phase,
                      plus 40 random circuits through the cancellation pass.

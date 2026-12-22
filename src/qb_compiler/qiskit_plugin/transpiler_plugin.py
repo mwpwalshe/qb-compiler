@@ -376,6 +376,74 @@ def _build_qubit_scores(cal_data: dict) -> dict[int, float]:
 # ═══════════════════════════════════════════════════════════════════════
 
 
+def calibration_layout_stage(layout_pass: Any, coupling_map: Any) -> Any:
+    """Build a complete Qiskit layout stage around *layout_pass*.
+
+    A layout stage has to do more than choose qubits: it must also widen the
+    circuit with ancillas and rewrite it onto physical qubits. Setting
+    ``property_set["layout"]`` before Qiskit's own stage does not work,
+    because that stage starts by clearing it, and setting it after does not
+    work either, because the circuit has already been rewritten. So the whole
+    stage is replaced. In order:
+
+    1. *layout_pass* sets ``property_set["layout"]``.
+    2. :class:`~qiskit.transpiler.passes.TrivialLayout`, only when the pass
+       above set nothing (calibration missing or too small for the circuit).
+    3. :class:`~qiskit.transpiler.passes.FullAncillaAllocation`,
+       :class:`~qiskit.transpiler.passes.EnlargeWithAncilla` and
+       :class:`~qiskit.transpiler.passes.ApplyLayout`.
+
+    *coupling_map* is a ``CouplingMap`` or a ``Target``.
+    """
+    from qiskit.passmanager import ConditionalController
+    from qiskit.transpiler import PassManager as QiskitPM
+    from qiskit.transpiler.passes import (
+        ApplyLayout,
+        EnlargeWithAncilla,
+        FullAncillaAllocation,
+        TrivialLayout,
+    )
+
+    def _no_layout_set(property_set: Any) -> bool:
+        return property_set["layout"] is None
+
+    return QiskitPM(
+        [
+            layout_pass,
+            ConditionalController([TrivialLayout(coupling_map)], condition=_no_layout_set),
+            FullAncillaAllocation(coupling_map),
+            EnlargeWithAncilla(),
+            ApplyLayout(),
+        ]
+    )
+
+
+def _largest_connected_component(edges: list[Any]) -> set[int]:
+    """Qubits of the largest connected piece of an edge list (empty if no edges)."""
+    neighbours: dict[int, set[int]] = {}
+    for edge in edges:
+        a, b = int(edge[0]), int(edge[1])
+        neighbours.setdefault(a, set()).add(b)
+        neighbours.setdefault(b, set()).add(a)
+
+    best: set[int] = set()
+    seen: set[int] = set()
+    for start in neighbours:
+        if start in seen:
+            continue
+        component = {start}
+        frontier = [start]
+        while frontier:
+            for nxt in neighbours[frontier.pop()]:
+                if nxt not in component:
+                    component.add(nxt)
+                    frontier.append(nxt)
+        seen |= component
+        if len(component) > len(best):
+            best = component
+    return best
+
+
 class QBCalibrationLayout(AnalysisPass):
     """Calibration-aware layout pass for Qiskit.
 
@@ -433,6 +501,11 @@ class QBCalibrationLayout(AnalysisPass):
         layout_phys = self._vf2_calibration_aware(dag, n_virtual)
         if layout_phys is None:
             ranked = sorted(self._scores.items(), key=lambda kv: kv[1])
+            # Stay inside one connected piece of the device when it is big
+            # enough: a qubit with no couplers cannot be routed to.
+            connected = _largest_connected_component(self._cal_data.get("coupling_map") or [])
+            if len(connected) >= n_virtual:
+                ranked = [(qid, score) for qid, score in ranked if qid in connected]
             layout_phys = [qid for qid, _ in ranked[:n_virtual]]
             logger.info(
                 "QBCalibrationLayout: VF2 didn't find an isomorphism: falling "
@@ -589,7 +662,8 @@ class QBCalibrationLayoutPlugin:
         1. :class:`QBCalibrationLayout`: set ``property_set["layout"]``
            from calibration-aware scoring.  Falls back to
            :class:`~qiskit.transpiler.passes.TrivialLayout` if
-           ``QB_CALIBRATION_PATH`` is not set.
+           ``QB_CALIBRATION_PATH`` is not set, or if the calibration does
+           not cover the circuit.
         2. :class:`~qiskit.transpiler.passes.FullAncillaAllocation` -
            reserve physical qubits not touched by the layout.
         3. :class:`~qiskit.transpiler.passes.EnlargeWithAncilla` -
@@ -600,12 +674,7 @@ class QBCalibrationLayoutPlugin:
         import os
 
         from qiskit.transpiler import PassManager as QiskitPM
-        from qiskit.transpiler.passes import (
-            ApplyLayout,
-            EnlargeWithAncilla,
-            FullAncillaAllocation,
-            TrivialLayout,
-        )
+        from qiskit.transpiler.passes import TrivialLayout
 
         coupling_map = pass_manager_config.coupling_map
         cal_path = os.environ.get("QB_CALIBRATION_PATH")
@@ -618,16 +687,9 @@ class QBCalibrationLayoutPlugin:
             # no calibration is available.
             layout_pass = TrivialLayout(coupling_map)
 
-        stage = [layout_pass]
-        if coupling_map is not None:
-            stage.extend(
-                [
-                    FullAncillaAllocation(coupling_map),
-                    EnlargeWithAncilla(),
-                    ApplyLayout(),
-                ]
-            )
-        return QiskitPM(stage)
+        if coupling_map is None:
+            return QiskitPM([layout_pass])
+        return calibration_layout_stage(layout_pass, coupling_map)
 
 
 class QBTranspilerPlugin(QBCalibrationLayoutPlugin):
@@ -747,31 +809,34 @@ def qb_transpile(
 
     # Prefer the calibration snapshot's coupling_map when present (live and
     # window-matched), else whatever the backend object reported, else None.
+    # A snapshot with no edges says nothing about topology, so it does not
+    # replace what the backend reported.
     coupling_map = backend_coupling
-    if cal_dict and "coupling_map" in cal_dict:
+    if cal_dict and cal_dict.get("coupling_map"):
         edges = cal_dict["coupling_map"]
         coupling_map = CouplingMap(couplinglist=edges)
+
+    use_calibration_layout = cal_dict is not None and coupling_map is not None
+    # Naming a layout method tells Qiskit the layout is chosen on purpose, so
+    # it does not add its own post-routing re-layout, which would move the
+    # circuit off the qubits the calibration picked. The stage itself is
+    # replaced below.
+    preset_kwargs: dict[str, Any] = {"layout_method": "trivial"} if use_calibration_layout else {}
 
     try:
         pm = generate_preset_pass_manager(
             optimization_level=optimization_level,
             basis_gates=basis_gates,
             coupling_map=coupling_map,
+            **preset_kwargs,
         )
 
-        # Inject calibration-aware layout if we have calibration data.
-        # The layout must be pre-set before Qiskit's own layout stage runs -
-        # appending to ``pm.layout`` after the preset stage already built a
-        # layout raises KeyError in Qiskit 2.x's ApplyLayout.  Using
-        # ``pre_layout`` lets QBCalibrationLayout seed ``property_set["layout"]``
-        # so the default layout stage skips its own finder.
-        if cal_dict is not None:
-            from qiskit.transpiler import PassManager as _PassManager
-
-            cal_layout = QBCalibrationLayout(cal_dict)
-            if pm.pre_layout is None:
-                pm.pre_layout = _PassManager()
-            pm.pre_layout.append(cal_layout)
+        # Use the calibration-aware layout when there is calibration data and
+        # a topology to lay out on. The whole layout stage is replaced; see
+        # calibration_layout_stage for why seeding or appending does not work.
+        if use_calibration_layout:
+            assert cal_dict is not None
+            pm.layout = calibration_layout_stage(QBCalibrationLayout(cal_dict), coupling_map)
 
         def _score(tc: QuantumCircuit) -> tuple[float, dict[str, Any]]:
             two_q = sum(
@@ -814,13 +879,13 @@ def qb_transpile(
                 basis_gates=basis_gates,
                 coupling_map=coupling_map,
                 seed_transpiler=seed,
+                **preset_kwargs,
             )
-            if cal_dict is not None:
-                from qiskit.transpiler import PassManager as _PassManager
-
-                pre = _PassManager()
-                pre.append(QBCalibrationLayout(cal_dict))
-                pm_seed.pre_layout = pre
+            if use_calibration_layout:
+                assert cal_dict is not None
+                pm_seed.layout = calibration_layout_stage(
+                    QBCalibrationLayout(cal_dict), coupling_map
+                )
             tc = pm_seed.run(circuit)
             score, entry = _score(tc)
             entry["seed"] = seed

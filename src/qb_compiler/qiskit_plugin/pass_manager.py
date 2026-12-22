@@ -15,6 +15,7 @@ from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qb_compiler.qiskit_plugin.transpiler_plugin import (
     QBCalibrationLayout,
     _load_calibration_dict,
+    calibration_layout_stage,
 )
 
 if TYPE_CHECKING:
@@ -74,18 +75,28 @@ class QBPassManager:
 
     def _build(self) -> Any:
         """Construct the Qiskit StagedPassManager."""
+        use_calibration_layout = (
+            self._cal_dict is not None and self._opt_level >= 2 and self._coupling_map is not None
+        )
+        # Naming a layout method stops Qiskit adding its own post-routing
+        # re-layout, which would move the circuit off the calibrated qubits.
         pm = generate_preset_pass_manager(
             optimization_level=self._opt_level,
             basis_gates=self._basis_gates,
             coupling_map=self._coupling_map,
+            **({"layout_method": "trivial"} if use_calibration_layout else {}),
         )
 
-        # Inject calibration-aware layout for levels 2+
-        if self._cal_dict is not None and self._opt_level >= 2:
-            cal_pass = QBCalibrationLayout(self._cal_dict)
-            pm.layout.append(cal_pass)
+        # The layout stage is replaced, not appended to: by the time an
+        # appended pass runs, Qiskit has already rewritten the circuit onto
+        # its own layout.
+        if use_calibration_layout:
+            assert self._cal_dict is not None
+            pm.layout = calibration_layout_stage(
+                QBCalibrationLayout(self._cal_dict), self._coupling_map
+            )
             logger.info(
-                "QBPassManager: injected QBCalibrationLayout at level %d",
+                "QBPassManager: calibration-aware layout stage at level %d",
                 self._opt_level,
             )
 

@@ -142,6 +142,8 @@ def _score_qubits_from_target(target: Any) -> dict[int, float]:
                 qargs_list = target.qargs_for_operation_name(op_name)
             except Exception:
                 continue
+            if qargs_list is None:
+                continue  # defined on every qubit, with no per-edge data
             for qargs in qargs_list:
                 if len(qargs) == 2 and qubit in qargs:
                     try:
