@@ -35,6 +35,40 @@ FIXED
                      bit, or an if block with an else branch or anything but
                      plain gates inside, is refused with InvalidCircuitError
                      and not guessed at.
+- from_qasm          the OpenQASM 2 reader matched one line at a time and
+                     skipped what it did not recognise, without a message.
+                     the statement after a one line gate definition was
+                     dropped, so Qiskit's own exports of ecr, ryy, iswap and
+                     others lost gates or came back empty. h q; measure q
+                     -> c; and reset q; on a whole register vanished. so did
+                     a second statement on a line and a statement split over
+                     two. rx(2*(pi/8)) was dropped and rx(pi^2) became
+                     rx(0). a program's own gate definition was ignored. it
+                     now reads through Qiskit's OpenQASM 2 loader and raises
+                     ValueError on anything it cannot read.
+- qbc compile        had a second parser of its own with the same faults and
+                     two more: cx a[0],b[0] across two registers became
+                     cx 0,0, and rx(pi/2) lost its angle. the depth,
+                     fidelity and receipt it printed described a different
+                     circuit. it now loads the file the way preflight and
+                     analyze do, which also means it reads OpenQASM 3.
+- to_qasm            wrote ecr, iswap and other gates outside qelib1.inc
+                     with no definition, so the output did not load, and
+                     could write an empty barrier. a condition was written
+                     against the wrong register. gates are now written with
+                     their definitions, and a circuit with a conditional
+                     gate gets one single bit register per classical bit.
+- from_qiskit        raised TypeError on UnitaryGate and PauliGate, and
+                     turned mcx, a circuit wrapped with to_gate() and
+                     standard gates such as iswap, csx and ccz into opaque
+                     placeholders that nothing downstream could simulate or
+                     score. standard gates now keep their meaning and
+                     anything else is expanded into its definition. reset
+                     comes back as a reset. an unbound parameter raises
+                     ValueError and says so.
+- 1 bit conditions   on Qiskit 2 a condition on a one bit register, the
+                     form if(c==1) takes in OpenQASM 2, was refused as if it
+                     were a wider register.
 - qb_transpile       the calibration never reached the placement. the layout
                      was set in a stage that Qiskit's own layout stage then
                      cleared, so the circuit went wherever Qiskit's default
@@ -122,6 +156,16 @@ FIXED
                      fixed pass. passmanager() has a separate open fault in
                      how it sets the layout, not fixed here.
 CHANGED
+- from_qasm errors   an unknown gate or an angle that does not parse used to
+                     be skipped or read as zero. both now raise ValueError.
+- missing include    a program that uses standard gates without include
+                     "qelib1.inc"; is not valid OpenQASM 2. it is still
+                     read, with a DeprecationWarning, and will be refused in
+                     a later release.
+- to_qasm output     gates outside qelib1.inc come with a gate or opaque
+                     line above the registers, and a circuit with a
+                     conditional gate declares creg c0[1]; creg c1[1]; ...
+                     in place of one creg c[n];
 - GateOp             two optional fields, clbit and condition, both None by
                      default. existing three argument construction and
                      measure_all() behave as before.

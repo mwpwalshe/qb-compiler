@@ -447,7 +447,7 @@ def compile(
     receipt: bool,
 ) -> None:
     """Compile a QASM circuit file."""
-    from qb_compiler.compiler import QBCircuit, QBCompiler
+    from qb_compiler.compiler import QBCompiler
 
     path = Path(circuit)
     try:
@@ -456,25 +456,37 @@ def compile(
         click.echo(f"Error: could not read '{circuit}' as a UTF-8 QASM file: {e}", err=True)
         sys.exit(1)
 
-    n_qubits = _parse_qasm_n_qubits(content)
-    if n_qubits < 1:
+    def _refuse_too_large(n_qubits: int) -> None:
+        if n_qubits > _MAX_QUBITS:
+            click.echo(
+                f"Error: qubit count {n_qubits} exceeds the supported maximum "
+                f"({_MAX_QUBITS}). Refusing to compile a pathologically large circuit.",
+                err=True,
+            )
+            sys.exit(1)
+
+    # Size check on the text first, so an absurd register is refused before
+    # anything tries to build it. OpenQASM 3 declares qubits differently and
+    # is checked after loading.
+    is_qasm3 = path.suffix.lower() == ".qasm3" or _looks_like_qasm3(content)
+    if not is_qasm3:
+        n_qubits = _parse_qasm_n_qubits(content)
+        if n_qubits < 1:
+            click.echo("Error: could not determine qubit count from QASM file.", err=True)
+            sys.exit(1)
+        _refuse_too_large(n_qubits)
+
+    # The same loader every other command uses, so a file means here what it
+    # means to preflight and analyze.
+    qc = _load_circuit(circuit)
+    if qc.num_qubits < 1:
         click.echo("Error: could not determine qubit count from QASM file.", err=True)
         sys.exit(1)
-    if n_qubits > _MAX_QUBITS:
-        click.echo(
-            f"Error: qubit count {n_qubits} exceeds the supported maximum "
-            f"({_MAX_QUBITS}). Refusing to compile a pathologically large circuit.",
-            err=True,
-        )
-        sys.exit(1)
-
-    qbc = QBCircuit(n_qubits)
-    for gate_name, qubits, params in _parse_qasm_gates(content, n_qubits):
-        qbc.add(gate_name, qubits, params)
+    _refuse_too_large(qc.num_qubits)
 
     try:
         compiler = QBCompiler(backend=backend, strategy=strategy)
-        result = compiler.compile(qbc)
+        result = compiler.compile(qc)
     except Exception as e:
         click.echo(f"Error: compilation failed: {e}", err=True)
         sys.exit(1)
@@ -1003,6 +1015,9 @@ def _load_live_calibration(backend_name: str) -> Any:
 
 def _looks_like_qasm3(text: str) -> bool:
     """Heuristic: does this source declare OpenQASM 3?"""
+    import re
+
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)  # block comments may come first
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("//"):
@@ -1095,40 +1110,6 @@ def _parse_qasm_n_qubits(content: str) -> int:
     for m in re.finditer(r"qreg\s+\w+\[(\d+)\]", content):
         total += int(m.group(1))
     return total
-
-
-def _parse_qasm_gates(
-    content: str, n_qubits: int
-) -> list[tuple[str, tuple[int, ...], tuple[float, ...]]]:
-    """Minimal QASM 2.0 gate extractor."""
-    import re
-
-    gates: list[tuple[str, tuple[int, ...], tuple[float, ...]]] = []
-    pattern = re.compile(
-        r"^(\w+)"
-        r"(?:\(([^)]*)\))?"
-        r"\s+"
-        r"([\w\[\],\s]+)"
-        r"\s*;",
-        re.MULTILINE,
-    )
-    for m in pattern.finditer(content):
-        name = m.group(1).lower()
-        if name in ("qreg", "creg", "include", "openqasm", "measure", "barrier"):
-            continue
-        param_str = m.group(2)
-        params: tuple[float, ...] = ()
-        if param_str:
-            try:
-                params = tuple(float(p.strip()) for p in param_str.split(","))
-            except ValueError:
-                params = ()
-        qubit_str = m.group(3)
-        qubit_refs = re.findall(r"\w+\[(\d+)\]", qubit_str)
-        qubits = tuple(int(q) for q in qubit_refs)
-        if qubits and all(0 <= q < n_qubits for q in qubits):
-            gates.append((name, qubits, params))
-    return gates
 
 
 @cli.command()

@@ -25,8 +25,156 @@ def _ensure_qiskit() -> None:
         ) from None
 
 
+def _standard_gates() -> dict[str, Any]:
+    """Qiskit's standard gates by name, without the non-gate entries."""
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    skip = {"measure", "delay"}
+    return {
+        name: gate for name, gate in get_standard_gate_name_mapping().items() if name not in skip
+    }
+
+
+def _numeric_params(op: Any) -> tuple[float, ...]:
+    """Parameters of *op* as floats, or ``ValueError`` if one is not a number."""
+    try:
+        return tuple(float(p) for p in op.params)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Unsupported operation {op.name!r}: it has an unbound or non-numeric parameter. "
+            "Bind every parameter before converting."
+        ) from exc
+
+
+def _keeps_its_name(op: Any, standard: dict[str, Any]) -> bool:
+    """True when *op* can be recorded by name alone.
+
+    That holds for a standard gate, and for an operation with no definition
+    to expand (an opaque gate, or a vendor-native one). A gate that carries
+    its own definition under a standard name keeps the name only if the
+    definition really is that gate; a program is free to define, say, its
+    own ``rzz`` with a different angle convention.
+    """
+    known = standard.get(op.name)
+    if known is not None and getattr(op, "base_class", type(op)) is known.base_class:
+        return True
+    definition = getattr(op, "definition", None)
+    if definition is None:
+        return True
+    if known is None or op.num_qubits > 3 or op.num_clbits:
+        return False
+    try:
+        from qiskit.quantum_info import Operator
+
+        reference = known.base_class(*_numeric_params(op))
+        return bool(Operator(definition).equiv(Operator(reference)))
+    except Exception:
+        return False
+
+
+def _add_operation(
+    circ: QBCircuit,
+    op: Any,
+    qubits: tuple[int, ...],
+    clbits: tuple[int, ...],
+    clbit_map: dict[Any, int],
+    condition: tuple[int, float] | None,
+    standard: dict[str, Any],
+) -> None:
+    """Append one Qiskit operation to *circ*, expanding it when it has no name here."""
+    from qiskit.circuit import Barrier, ControlFlowOp, Measure
+
+    if isinstance(op, Measure):
+        if condition is not None:
+            raise ValueError(
+                "Unsupported classical condition: a conditional measurement cannot be represented"
+            )
+        circ.add_measurement(qubits[0], clbits[0])
+        return
+    if isinstance(op, Barrier):
+        circ.add_barrier(qubits)
+        return
+
+    if op.name == "if_else":
+        # Qiskit 2.x writes a conditional gate as an if block.
+        if condition is not None:
+            raise ValueError(
+                "Unsupported classical condition: nested if blocks cannot be represented"
+            )
+        inner_condition = _single_bit_condition(op.condition, clbit_map)
+        true_body, false_body = op.params[0], op.params[1]
+        if false_body is not None:
+            raise ValueError(
+                "Unsupported classical condition: an if block with an else branch "
+                "cannot be represented"
+            )
+        inner_qubits = {bit: qubits[i] for i, bit in enumerate(true_body.qubits)}
+        for inner in true_body.data:
+            inner_op = inner.operation
+            if inner.clbits or isinstance(inner_op, (ControlFlowOp, Barrier)):
+                raise ValueError(
+                    f"Unsupported classical condition: {inner_op.name!r} inside an if "
+                    "block cannot be represented; only plain gates can"
+                )
+            _add_operation(
+                circ,
+                inner_op,
+                tuple(inner_qubits[q] for q in inner.qubits),
+                (),
+                clbit_map,
+                inner_condition,
+                standard,
+            )
+        return
+    if isinstance(op, ControlFlowOp):
+        raise ValueError(
+            f"Unsupported operation {op.name!r}: only a plain if block is supported, not "
+            "loops, switches or other control flow"
+        )
+
+    # Qiskit 1.x carries the condition on the operation itself.
+    if getattr(op, "condition", None) is not None:
+        if condition is not None:
+            raise ValueError(
+                "Unsupported classical condition: nested conditions cannot be represented"
+            )
+        condition = _single_bit_condition(op.condition, clbit_map)
+
+    if _keeps_its_name(op, standard):
+        circ.add_gate(
+            QBGate(
+                name=op.name.lower(),
+                qubits=qubits,
+                params=_numeric_params(op),
+                condition=condition,
+            )
+        )
+        return
+
+    # No name for it here: expand its definition in place.
+    definition = op.definition
+    inner_qubits = {bit: qubits[i] for i, bit in enumerate(definition.qubits)}
+    inner_clbits = {bit: clbits[i] for i, bit in enumerate(definition.clbits)}
+    for inner in definition.data:
+        _add_operation(
+            circ,
+            inner.operation,
+            tuple(inner_qubits[q] for q in inner.qubits),
+            tuple(inner_clbits[c] for c in inner.clbits),
+            clbit_map,
+            condition,
+            standard,
+        )
+
+
 def from_qiskit(qc: QuantumCircuit) -> QBCircuit:
     """Convert a Qiskit :class:`QuantumCircuit` to a :class:`QBCircuit`.
+
+    A standard gate is recorded by name. A gate with no name here, such as a
+    ``UnitaryGate``, a multi-controlled X or a circuit wrapped with
+    ``to_gate()``, is expanded into the gates of its definition, so the
+    result is always the same operation. A global phase is not kept, which
+    changes nothing a measurement can see.
 
     Parameters
     ----------
@@ -37,9 +185,14 @@ def from_qiskit(qc: QuantumCircuit) -> QBCircuit:
     -------
     QBCircuit
         Equivalent vendor-neutral circuit.
+
+    Raises
+    ------
+    ValueError
+        For an unbound parameter, for control flow other than a plain if
+        block, and for a condition that is not on a single classical bit.
     """
     _ensure_qiskit()
-    from qiskit.circuit import Barrier, Measure
 
     n_qubits = qc.num_qubits
     n_clbits = qc.num_clbits
@@ -48,55 +201,18 @@ def from_qiskit(qc: QuantumCircuit) -> QBCircuit:
     # Build qubit/clbit -> index maps
     qubit_map = {qubit: idx for idx, qubit in enumerate(qc.qubits)}
     clbit_map = {clbit: idx for idx, clbit in enumerate(qc.clbits)}
+    standard = _standard_gates()
 
     for instruction in qc.data:
-        op = instruction.operation
-        qubits = tuple(qubit_map[q] for q in instruction.qubits)
-        clbits = tuple(clbit_map[c] for c in instruction.clbits)
-
-        if isinstance(op, Measure):
-            circ.add_measurement(qubits[0], clbits[0])
-        elif isinstance(op, Barrier):
-            circ.add_barrier(qubits)
-        elif op.name == "if_else":
-            # Qiskit 2.x writes a conditional gate as an if block.
-            condition = _single_bit_condition(op.condition, clbit_map)
-            true_body, false_body = op.params[0], op.params[1]
-            if false_body is not None:
-                raise ValueError(
-                    "Unsupported classical condition: an if block with an else branch "
-                    "cannot be represented"
-                )
-            inner_qubits = {bit: qubits[i] for i, bit in enumerate(true_body.qubits)}
-            for inner in true_body.data:
-                inner_op = inner.operation
-                if inner.clbits or not hasattr(inner_op, "to_matrix") or inner_op.name == "if_else":
-                    raise ValueError(
-                        f"Unsupported classical condition: '{inner_op.name}' inside an if "
-                        "block cannot be represented; only plain gates can"
-                    )
-                circ.add_gate(
-                    QBGate(
-                        name=inner_op.name.lower(),
-                        qubits=tuple(inner_qubits[q] for q in inner.qubits),
-                        params=tuple(float(p) for p in inner_op.params),
-                        condition=condition,
-                    )
-                )
-        else:
-            # Qiskit 1.x carries the condition on the operation itself.
-            condition = None
-            if getattr(op, "condition", None) is not None:
-                condition = _single_bit_condition(op.condition, clbit_map)
-
-            params = tuple(float(p) for p in op.params) if op.params else ()
-            gate = QBGate(
-                name=op.name.lower(),
-                qubits=qubits,
-                params=params,
-                condition=condition,
-            )
-            circ.add_gate(gate)
+        _add_operation(
+            circ,
+            instruction.operation,
+            tuple(qubit_map[q] for q in instruction.qubits),
+            tuple(clbit_map[c] for c in instruction.clbits),
+            clbit_map,
+            None,
+            standard,
+        )
 
     return circ
 
@@ -111,7 +227,10 @@ def _single_bit_condition(condition: Any, clbit_map: dict[Any, int]) -> tuple[in
     target, value = condition if isinstance(condition, tuple) else (None, None)
     if target is not None and target in clbit_map:
         return (clbit_map[target], float(value))
-    bits = list(target) if target is not None and hasattr(target, "__iter__") else []
+    try:
+        bits = list(target) if target is not None else []
+    except TypeError:  # a classical expression, not a register
+        bits = []
     if len(bits) == 1 and bits[0] in clbit_map:
         return (clbit_map[bits[0]], float(value))
     raise ValueError(
@@ -243,78 +362,45 @@ def any_to_qiskit(circuit: Any) -> QuantumCircuit:
     )
 
 
-def to_qiskit(circuit: QBCircuit) -> QuantumCircuit:
+def to_qiskit(circuit: QBCircuit, *, register_conditions: bool = False) -> QuantumCircuit:
     """Convert a :class:`QBCircuit` to a Qiskit :class:`QuantumCircuit`.
 
     Parameters
     ----------
     circuit : QBCircuit
         Source circuit.
+    register_conditions : bool
+        When the circuit has a conditional gate, give every classical bit a
+        one-bit register of its own (``c0``, ``c1``, ...) and write each
+        condition against its register. OpenQASM 2 can only compare a whole
+        register, so this is the form its writer needs. The default keeps
+        one register and writes a condition against the single bit.
 
     Returns
     -------
     qiskit.circuit.QuantumCircuit
-        Equivalent Qiskit circuit.
+        Equivalent Qiskit circuit. A gate name Qiskit has no standard gate
+        for is written as an opaque gate of that name.
     """
     _ensure_qiskit()
+    from qiskit.circuit import Gate as QiskitGate
     from qiskit.circuit import QuantumCircuit
-    from qiskit.circuit.library import standard_gates
 
-    qc = QuantumCircuit(circuit.n_qubits, circuit.n_clbits, name=circuit.name)
+    per_bit_registers = register_conditions and any(
+        isinstance(op, QBGate) and op.condition is not None for op in circuit.iter_ops()
+    )
+    if per_bit_registers:
+        from qiskit.circuit import ClassicalRegister, QuantumRegister
 
-    # Build a lookup for standard gate classes by lowercase name
-    _gate_map: dict[str, type] = {}
-    for attr_name in dir(standard_gates):
-        cls = getattr(standard_gates, attr_name)
-        if isinstance(cls, type) and hasattr(cls, "name"):
-            try:
-                inst = cls.__new__(cls)  # type: ignore[call-overload]
-                if hasattr(inst, "name"):
-                    _gate_map[inst.name.lower()] = cls
-            except Exception:
-                pass
-
-    # Common overrides / aliases that the introspection might miss
-    _name_overrides = {
-        "cx": "CXGate",
-        "cz": "CZGate",
-        "cy": "CYGate",
-        "ch": "CHGate",
-        "ccx": "CCXGate",
-        "swap": "SwapGate",
-        "cswap": "CSwapGate",
-        "ecr": "ECRGate",
-        "h": "HGate",
-        "x": "XGate",
-        "y": "YGate",
-        "z": "ZGate",
-        "s": "SGate",
-        "sdg": "SdgGate",
-        "t": "TGate",
-        "tdg": "TdgGate",
-        "sx": "SXGate",
-        "sxdg": "SXdgGate",
-        "rx": "RXGate",
-        "ry": "RYGate",
-        "rz": "RZGate",
-        "p": "PhaseGate",
-        "cp": "CPhaseGate",
-        "crx": "CRXGate",
-        "cry": "CRYGate",
-        "crz": "CRZGate",
-        "rxx": "RXXGate",
-        "ryy": "RYYGate",
-        "rzz": "RZZGate",
-        "u": "UGate",
-        "u1": "U1Gate",
-        "u2": "U2Gate",
-        "u3": "U3Gate",
-        "id": "IGate",
-    }
-    for gname, cls_name in _name_overrides.items():
-        cls = getattr(standard_gates, cls_name, None)
-        if cls is not None:
-            _gate_map[gname] = cls
+        qc = QuantumCircuit(
+            QuantumRegister(circuit.n_qubits, "q"),
+            *(ClassicalRegister(1, f"c{i}") for i in range(circuit.n_clbits)),
+            name=circuit.name,
+        )
+    else:
+        qc = QuantumCircuit(circuit.n_qubits, circuit.n_clbits, name=circuit.name)
+    gate_map = {name: gate.base_class for name, gate in _standard_gates().items()}
+    gate_map["cnot"] = gate_map["cx"]
 
     for op in circuit.iter_ops():
         if isinstance(op, QBMeasure):
@@ -322,17 +408,11 @@ def to_qiskit(circuit: QBCircuit) -> QuantumCircuit:
         elif isinstance(op, QBBarrier):
             qc.barrier(*op.qubits)
         elif isinstance(op, QBGate):
-            gate_cls = _gate_map.get(op.name)
+            gate_cls = gate_map.get(op.name)
             if gate_cls is not None:
-                try:
-                    gate_inst = gate_cls(*op.params) if op.params else gate_cls()
-                except TypeError:
-                    # Some gates need specific arg handling
-                    gate_inst = gate_cls(*op.params)
+                gate_inst = gate_cls(*op.params)
             else:
-                # Fallback: use a generic unitary placeholder via append
-                from qiskit.circuit import Gate as QiskitGate
-
+                # No standard gate of this name: an opaque gate that keeps it.
                 gate_inst = QiskitGate(op.name, len(op.qubits), list(op.params))
 
             if op.condition is None:
@@ -343,7 +423,8 @@ def to_qiskit(circuit: QBCircuit) -> QuantumCircuit:
                     raise ValueError(
                         f"Condition value {value!r} on classical bit {clbit} is not 0 or 1"
                     )
-                with qc.if_test((qc.clbits[clbit], int(value))):
+                target: Any = qc.cregs[clbit] if per_bit_registers else qc.clbits[clbit]
+                with qc.if_test((target, int(value))):
                     qc.append(gate_inst, list(op.qubits))
 
     return qc
