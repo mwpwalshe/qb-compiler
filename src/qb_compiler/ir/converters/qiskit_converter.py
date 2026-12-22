@@ -424,7 +424,17 @@ def to_qiskit(circuit: QBCircuit, *, register_conditions: bool = False) -> Quant
                         f"Condition value {value!r} on classical bit {clbit} is not 0 or 1"
                     )
                 target: Any = qc.cregs[clbit] if per_bit_registers else qc.clbits[clbit]
-                with qc.if_test((target, int(value))):
-                    qc.append(gate_inst, list(op.qubits))
+                if per_bit_registers and hasattr(gate_inst, "c_if"):
+                    # Qiskit 1.x: its OpenQASM 2 writer only knows the older
+                    # condition form, which Qiskit 2 removed.
+                    import warnings
+
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", DeprecationWarning)
+                        conditioned = gate_inst.to_mutable().c_if(target, int(value))
+                    qc.append(conditioned, list(op.qubits))
+                else:
+                    with qc.if_test((target, int(value))):
+                        qc.append(gate_inst, list(op.qubits))
 
     return qc
