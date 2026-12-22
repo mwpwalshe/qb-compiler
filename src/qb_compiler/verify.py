@@ -319,6 +319,7 @@ def verify_viability(
             _RECORDS_FILE,
             {
                 "timestamp": result.timestamp,
+                "runner": _runner_label(runner),
                 "backend": result.backend,
                 "n_qubits": result.n_qubits,
                 "predicted_fidelity": result.predicted_fidelity,
@@ -344,10 +345,18 @@ def accuracy_summary(*, include_ideal_sim: bool = False) -> dict[str, Any]:
     Returns
     -------
     dict
-        ``n`` (record count), ``median_abs_discrepancy``,
-        ``mean_signed_discrepancy``, and ``per_backend_counts``
-        (backend name to record count).  When the log is empty,
-        ``n`` is 0 and the discrepancy fields are ``None``.
+        ``n`` (record count), ``n_excluded_ideal_sim`` (records left out
+        because they came from the ideal simulator),
+        ``median_abs_discrepancy``, ``mean_signed_discrepancy``, and
+        ``per_backend_counts`` (backend name to record count).  When no
+        record is counted, ``n`` is 0 and the discrepancy fields are
+        ``None``.
+
+    Notes
+    -----
+    A record is recognised as an ideal-simulator run by its ``runner``
+    field.  Records written before 0.14.1 have no such field and are
+    counted, because nothing in them says how they were run.
     """
     records = read_jsonl(_RECORDS_FILE)
     excluded = 0
@@ -368,6 +377,7 @@ def accuracy_summary(*, include_ideal_sim: bool = False) -> dict[str, Any]:
     backends = Counter(str(r.get("backend") or "unknown") for r in records)
     return {
         "n": len(discrepancies),
+        "n_excluded_ideal_sim": excluded,
         "median_abs_discrepancy": statistics.median(abs(d) for d in discrepancies),
         "mean_signed_discrepancy": statistics.mean(discrepancies),
         "per_backend_counts": dict(backends),

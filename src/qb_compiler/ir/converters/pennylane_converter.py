@@ -131,10 +131,15 @@ def _check_measurement(meas: Any) -> None:
     )
 
 
-def from_pennylane(tape_or_qnode: Any) -> QBCircuit:
+def from_pennylane(tape_or_qnode: Any, *, wire_order: Any = None) -> QBCircuit:
     """Convert a PennyLane tape (or list of operations) to a :class:`QBCircuit`.
 
-    Wire labels are mapped to contiguous integer indices in sorted order.
+    By default only the wires the operations and measurements name are
+    kept, numbered from zero in sorted order. A wire nothing acts on is
+    therefore dropped and the ones after it move down. Pass *wire_order* to
+    fix the numbering instead, for example ``range(4)`` to read back a
+    four-qubit circuit written by :func:`to_pennylane`.
+
     Measurement processes consume one classical bit per measured wire. A
     ``sample``, ``counts`` or ``probs`` with no wires reads every wire.
 
@@ -147,6 +152,9 @@ def from_pennylane(tape_or_qnode: Any) -> QBCircuit:
     tape_or_qnode : pennylane.tape.QuantumTape | QNode | list
         Source operations. A QNode must take no arguments; otherwise build
         the tape with ``qml.workflow.construct_tape`` and pass that.
+    wire_order : sequence, optional
+        The wire labels in index order. It may name wires nothing acts on;
+        it must name every wire something does.
 
     Returns
     -------
@@ -185,10 +193,18 @@ def from_pennylane(tape_or_qnode: Any) -> QBCircuit:
     if not wires:
         raise ValueError("PennyLane tape has no wires")
 
-    try:
-        ordered = sorted(wires)
-    except TypeError:
-        ordered = wires  # heterogeneous labels: preserve discovery order
+    if wire_order is not None:
+        ordered = list(wire_order)
+        if len(set(ordered)) != len(ordered):
+            raise ValueError("wire_order names a wire more than once")
+        missing = [w for w in wires if w not in set(ordered)]
+        if missing:
+            raise ValueError(f"wire_order does not name wires the circuit acts on: {missing}")
+    else:
+        try:
+            ordered = sorted(wires)
+        except TypeError:
+            ordered = wires  # heterogeneous labels: preserve discovery order
     wire_map = {w: idx for idx, w in enumerate(ordered)}
 
     # A measurement naming no wires reads all of them.

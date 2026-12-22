@@ -69,6 +69,12 @@ FIXED
 - 1 bit conditions   on Qiskit 2 a condition on a one bit register, the
                      form if(c==1) takes in OpenQASM 2, was refused as if it
                      were a wider register.
+- verify records     the 0.9 notes said ideal simulator runs were tagged and
+                     left out of accuracy_summary. the tag was never
+                     written, so every simulator run counted as hardware
+                     accuracy. verify_viability now writes it. records
+                     written before 0.14.1 carry no tag and are still
+                     counted; nothing in them says how they were run.
 - qb_transpile       the calibration never reached the placement. the layout
                      was set in a stage that Qiskit's own layout stage then
                      cleared, so the circuit went wherever Qiskit's default
@@ -156,6 +162,9 @@ FIXED
                      fixed pass. passmanager() has a separate open fault in
                      how it sets the layout, not fixed here.
 CHANGED
+- SECURITY.md        named 0.1.x as the supported version and pointed
+                     advisories at a repository that is not this one. both
+                     corrected.
 - from_qasm errors   an unknown gate or an angle that does not parse used to
                      be skipped or read as zero. both now raise ValueError.
 - missing include    a program that uses standard gates without include
@@ -174,6 +183,15 @@ CHANGED
 - cancellation docs  the QBGateCancellation docstring said it merged rotation
                      gates. it never did and now says so.
 ADDED
+- qubit_order        from_cirq(circuit, qubit_order=...) and
+                     from_pennylane(tape, wire_order=...) fix the qubit
+                     numbering. without it both readers keep only the
+                     qubits something acts on and number them from zero, so
+                     a gate on qubits 1 and 3 of four comes back on 0 and 1
+                     of two. that default is unchanged and is now written
+                     down.
+- n_excluded_ideal_sim  accuracy_summary reports it whether or not any
+                     record was counted; before, only when none was.
 - calibration_layout_stage  builds a complete Qiskit layout stage around a
                      pass that sets a layout: the pass, a trivial layout if
                      it set none, ancilla allocation and layout application.

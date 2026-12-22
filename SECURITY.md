@@ -4,7 +4,7 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | Current release    |
+| 0.14.x  | Current release    |
 
 ## Reporting a Vulnerability
 
@@ -45,4 +45,4 @@ The following are in scope:
 ## Security Advisories
 
 Published security advisories will be listed at:
-https://github.com/qubitboost/qb-compiler/security/advisories
+https://github.com/mwpwalshe/qb-compiler/security/advisories

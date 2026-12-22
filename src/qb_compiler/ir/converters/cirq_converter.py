@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from qb_compiler.ir.circuit import QBCircuit
 from qb_compiler.ir.operations import QBGate
@@ -72,11 +72,18 @@ def _cirq_gate_to_qb(gate: cirq.Gate) -> tuple[str, tuple[float, ...]]:
 _OWN_KEY = re.compile(r"m\d+_(\d+)")
 
 
-def from_cirq(circuit: cirq.Circuit) -> QBCircuit:
+def from_cirq(circuit: cirq.Circuit, *, qubit_order: Any = None) -> QBCircuit:
     """Convert a Cirq :class:`~cirq.Circuit` to a :class:`QBCircuit`.
 
-    Qubits are mapped to contiguous integer indices in Cirq's sorted qubit
-    order.  Measurements consume one classical bit per measured qubit, in the
+    By default only the qubits the circuit acts on are kept, numbered from
+    zero in Cirq's sorted qubit order. A qubit nothing acts on is therefore
+    dropped and the ones after it move down: a gate on ``LineQubit(1)`` and
+    ``LineQubit(3)`` becomes a gate on qubits 0 and 1 of a two-qubit circuit.
+    Pass *qubit_order* to fix the numbering instead, for example
+    ``cirq.LineQubit.range(4)`` to read back a four-qubit circuit written by
+    :func:`to_cirq`.
+
+    Measurements consume one classical bit per measured qubit, in the
     order encountered. A circuit written by :func:`to_cirq` carries the
     classical bit in each measurement key, and those are read back so a round
     trip keeps the mapping.
@@ -89,6 +96,9 @@ def from_cirq(circuit: cirq.Circuit) -> QBCircuit:
     ----------
     circuit : cirq.Circuit
         Source circuit.
+    qubit_order : sequence of cirq.Qid, optional
+        The qubits in index order. It may name qubits the circuit does not
+        act on; it must name every qubit it does.
 
     Returns
     -------
@@ -98,7 +108,15 @@ def from_cirq(circuit: cirq.Circuit) -> QBCircuit:
     _ensure_cirq()
     import cirq
 
-    qubits = sorted(circuit.all_qubits())
+    if qubit_order is None:
+        qubits = sorted(circuit.all_qubits())
+    else:
+        qubits = list(qubit_order)
+        if len(set(qubits)) != len(qubits):
+            raise ValueError("qubit_order names a qubit more than once")
+        missing = sorted(circuit.all_qubits() - set(qubits))
+        if missing:
+            raise ValueError(f"qubit_order does not name qubits the circuit acts on: {missing}")
     if not qubits:
         raise ValueError("Cirq circuit has no qubits")
     qubit_map = {q: idx for idx, q in enumerate(qubits)}
