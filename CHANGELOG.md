@@ -258,8 +258,8 @@ FIXED
 - passmanager()      QBCalibrationPass, which qb_compiler.passmanager() adds
                      for a backend or target, carried its own copy of that
                      cancellation logic with both faults. it now calls the
-                     fixed pass. passmanager() has a separate open fault in
-                     how it sets the layout, not fixed here.
+                     fixed pass. the fault in how passmanager() set the
+                     layout is fixed in the passmanager() entry above.
 - three-qubit routing  NoiseAwareRouter and CorrelatedErrorRouter passed a
                      gate on three or more qubits through with its qubits
                      renamed and not brought together, so a ccx could land

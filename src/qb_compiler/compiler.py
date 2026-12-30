@@ -512,14 +512,17 @@ class _RotationMergePass(BasePass):
 
 
 class _BasisTranslationPass(BasePass):
-    """Decompose gates not in the target basis set.
+    """Rewrite every gate in the backend's native gates.
 
-    Supports a small but useful set of decompositions:
+    A few common gates have a rule of their own, which keeps their output short:
     - h  -> rz(pi/2) sx rz(pi/2)      (IBM basis)
     - h  -> rz(pi/2) rx(pi/2) rz(pi/2) (rx/rz basis, e.g. Rigetti)
     - cx -> cz with surrounding h      (cz-native bases)
 
-    Each rule equals the gate it replaces up to a global phase.
+    Every other gate, and every gate on the IonQ, IQM and Quantinuum bases, goes
+    through :func:`~qb_compiler.passes.transformation.native_basis.translate_to_native`.
+    Each rewrite equals the gate it replaces up to a global phase. A gate with no
+    translation is left in place with a ``UserWarning`` that names it.
     """
 
     name = "basis_translation"
@@ -572,7 +575,7 @@ class _BasisTranslationPass(BasePass):
 
     @staticmethod
     def _decompose(op: GateOp, basis_set: set[str]) -> list[GateOp]:
-        """Best-effort decomposition of a single gate into basis gates."""
+        """One gate by its own rule, or unchanged for the general translation to handle."""
         q = op.qubits
         pi = math.pi
 

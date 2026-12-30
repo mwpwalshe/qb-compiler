@@ -73,7 +73,9 @@ class QiskitBasisNotSupportedError(BackendNotSupportedError, ValueError):
             f"gates ({gates}) are not standard Qiskit gates, and Qiskit cannot translate "
             f"a circuit into gates it only knows by name. Build the pass manager from "
             f"the vendor's Qiskit backend object, or from a Target that defines these "
-            f"gates, with qb_compiler.passmanager(backend_or_target). "
+            f"gates, with qb_compiler.passmanager(backend_or_target). To compile to "
+            f"these gates without Qiskit's pipeline, use "
+            f"QBCompiler.from_backend(name).compile(circuit). "
             f"Backend names that do work here: {', '.join(self.available)}.",
         )
 
