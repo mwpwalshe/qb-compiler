@@ -27,7 +27,9 @@ Legend: ✅ works · ⚠ code exists, not proven on a real device · ✗ absent.
   Converters lazy-import their SDK; tests run for cirq + qasm3, skip for pennylane when absent.
 - **Transpilation (layer 4), multi-platform output, qiskit-centric engine.** `qiskit.transpile`
   + per-vendor basis-gate decomposition + custom passes produces **vendor-native compiled circuits for
-  all 6 vendors**. Layout/routing uses qiskit Sabre (no native pyQuil/IonQ transpilers).
+  all 5 vendors**, as of 0.14.1. Before that `QBCompiler.compile` translated only h, cx, cz, x and
+  sx and left other gates as they were. Layout/routing uses qiskit Sabre (no native pyQuil/IonQ
+  transpilers).
 - **Execution (layer 7), NONE, by design.** qb-compiler is **preflight/analyze/compile only**; it does
   NOT submit jobs to any QPU. (`verify` checks predictions on a simulator.) Hardware submission is the
   QubitBoost platform's role, not the OSS tool's.
@@ -47,7 +49,7 @@ dem-audit · dem-canonicalize`
 `[qubitboost]` hub. **Missing:** no `[quantinuum]`, no `[azure]`, no `[cirq]`/`[pennylane]`.
 
 ## Honest one-line verdict
-qb-compiler is **truly multi-platform for targeting** (specs, native compile, cost across all 6
+qb-compiler is **truly multi-platform for targeting** (specs, native compile, cost across all 5
 vendors) and **partially multi-platform for live data** (IBM genuinely live; IonQ/Rigetti/IQM
 live-but-unvalidated; Quantinuum static-only). It is **single-ecosystem on input** (Qiskit/QASM2) and
 **non-executing** by design.
