@@ -5,7 +5,7 @@ All notable changes to [qb-compiler](https://qubitboost.io/compiler), the open-s
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.14.1 - unreleased
+## 0.14.1 - 2026-12-30
 
 A correctness release. Five rewrite rules produced a circuit that was not the circuit they were
 given: four were reported by ArthurShy in #41 and #42, the fifth is the same fault in the default
