@@ -69,6 +69,22 @@ FIXED
 - 1 bit conditions   on Qiskit 2 a condition on a one bit register, the
                      form if(c==1) takes in OpenQASM 2, was refused as if it
                      were a wider register.
+- native gates       QBCompiler.compile translated five gates to the
+                     backend's own set (h, cx, cz, x, sx) and left the rest
+                     as they were. ry, t, swap, iswap, ccx and the like came
+                     out untouched, and for IonQ and Quantinuum nothing was
+                     translated at all, so the compiled circuit was the
+                     right operation in gates the device does not have.
+                     every standard gate now ends in native gates on every
+                     backend: rz, sx, x, cz on IBM; rx, rz, cz on Rigetti;
+                     gpi, gpi2, ms on IonQ; prx, cz on IQM; rz, u1q, zz on
+                     Quantinuum. each rule is checked against the unitary
+                     it replaces. a gate with no translation is left in
+                     place with a UserWarning that names it.
+- native gates in Qiskit  to_qiskit wrote gpi, gpi2, ms, prx, u1q and zz as
+                     opaque gates with no matrix, so a compiled IonQ or IQM
+                     circuit could not be simulated or scored. they now
+                     carry their definition.
 - bad edges          the mapper read any two qubit error above 2% as exactly
                      2%, so an edge measured at 90% scored like one at 2.5%
                      and could be chosen. the recorded rate is used now. the
@@ -250,6 +266,18 @@ CHANGED
                      non standard gates for these backends. they now raise
                      QiskitBasisNotSupportedError, which says what to do
                      instead and is still a ValueError.
+- compiled depth     compiled_depth and gate counts are higher than in
+                     0.14.0 for any circuit that used gates outside the
+                     backend's set, because those gates are now written out
+                     in native gates. depth_reduction_pct falls with it. the
+                     old figures counted gates the device cannot run.
+- native conventions gpi and gpi2 take their phase in turns and ms takes
+                     (phase 0, phase 1, angle) in turns, as IonQ's API does.
+                     prx and u1q take (theta, phi) in radians. zz is the
+                     fixed exp(-i pi/4 ZZ). IonQ and IQM have no Z rotation:
+                     it is folded into the phase of the gates after it, and
+                     what is left on an unmeasured qubit at the end is
+                     written as two pi pulses.
 - fidelity numbers   estimated_fidelity is lower than in 0.14.0 for circuits
                      with gates on three or more qubits, and for routed
                      circuits with X or Y gates. depth and gate counts are
@@ -278,6 +306,8 @@ CHANGED
 - cancellation docs  the QBGateCancellation docstring said it merged rotation
                      gates. it never did and now says so.
 ADDED
+- native_basis       qb_compiler.passes.transformation.native_basis holds
+                     translate_to_native and native_definition.
 - final_layout       both routers report where each circuit qubit ends up.
 - QiskitBasisNotSupportedError  in qb_compiler.qiskit_plugin.
 - qubit_order        from_cirq(circuit, qubit_order=...) and

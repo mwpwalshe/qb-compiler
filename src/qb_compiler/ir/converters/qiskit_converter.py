@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from qb_compiler.ir.circuit import QBCircuit
 from qb_compiler.ir.operations import QBBarrier, QBGate, QBMeasure
+from qb_compiler.passes.transformation.native_basis import NATIVE_GATES, native_definition
 
 if TYPE_CHECKING:
     from qiskit.circuit import QuantumCircuit
@@ -58,6 +59,8 @@ def _keeps_its_name(op: Any, standard: dict[str, Any]) -> bool:
     known = standard.get(op.name)
     if known is not None and getattr(op, "base_class", type(op)) is known.base_class:
         return True
+    if op.name in NATIVE_GATES:
+        return True  # a vendor-native gate, written by to_qiskit with its definition
     definition = getattr(op, "definition", None)
     if definition is None:
         return True
@@ -379,8 +382,10 @@ def to_qiskit(circuit: QBCircuit, *, register_conditions: bool = False) -> Quant
     Returns
     -------
     qiskit.circuit.QuantumCircuit
-        Equivalent Qiskit circuit. A gate name Qiskit has no standard gate
-        for is written as an opaque gate of that name.
+        Equivalent Qiskit circuit. A vendor-native gate (``gpi``, ``gpi2``,
+        ``ms``, ``prx``, ``u1q``, ``zz``) is written under its own name with
+        a definition in standard gates. Any other name Qiskit has no
+        standard gate for is written as an opaque gate of that name.
     """
     _ensure_qiskit()
     from qiskit.circuit import Gate as QiskitGate
@@ -412,8 +417,13 @@ def to_qiskit(circuit: QBCircuit, *, register_conditions: bool = False) -> Quant
             if gate_cls is not None:
                 gate_inst = gate_cls(*op.params)
             else:
-                # No standard gate of this name: an opaque gate that keeps it.
+                # No standard gate of this name: a gate that keeps it. A
+                # vendor-native gate carries its definition, so the circuit
+                # can be simulated and scored; anything else is opaque.
                 gate_inst = QiskitGate(op.name, len(op.qubits), list(op.params))
+                definition = native_definition(op.name, op.params)
+                if definition is not None and definition.num_qubits == len(op.qubits):
+                    gate_inst.definition = definition
 
             if op.condition is None:
                 qc.append(gate_inst, list(op.qubits))

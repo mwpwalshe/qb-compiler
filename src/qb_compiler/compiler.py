@@ -516,6 +516,29 @@ class _BasisTranslationPass(BasePass):
                 ]
             new_ops.extend(decomposed)
 
+        if any(op.name not in basis_set for op in new_ops):
+            # The rules above cover a handful of gates. Everything else goes
+            # through the general translation, for every vendor family.
+            from qb_compiler.passes.transformation.native_basis import translate_to_native
+
+            new_ops, untranslated = translate_to_native(
+                new_ops,
+                basis,
+                lambda name, qubits, params, condition: GateOp(
+                    name, qubits, params, None, condition
+                ),
+            )
+            if untranslated:
+                import warnings
+
+                warnings.warn(
+                    f"Gates {untranslated} have no translation to the native gates "
+                    f"{sorted(set(basis) - {'measure', 'reset', 'barrier'})} and were left "
+                    "in the compiled circuit, which will not run on the backend as it stands.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
         circuit.ops = new_ops
         return circuit
 
