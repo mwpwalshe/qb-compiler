@@ -92,8 +92,12 @@ class TopologyMapper(TransformationPass):
         interactions: dict[tuple[int, int], int] = defaultdict(int)
         for op in circuit.iter_ops():
             if isinstance(op, QBGate) and op.num_qubits >= 2:
-                q_sorted = sorted(op.qubits[:2])
-                interactions[(q_sorted[0], q_sorted[1])] += 1
+                # Every pair of operands: a gate on three qubits ties all
+                # three together, not only its first two.
+                q_sorted = sorted(set(op.qubits))
+                for i, q_a in enumerate(q_sorted):
+                    for q_b in q_sorted[i + 1 :]:
+                        interactions[(q_a, q_b)] += 1
         return dict(interactions)
 
     def _find_layout(

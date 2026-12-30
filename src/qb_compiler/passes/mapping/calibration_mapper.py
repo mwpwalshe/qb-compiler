@@ -265,6 +265,17 @@ class CalibrationMapper(TransformationPass):
             if pair not in self._two_qubit_error or best < self._two_qubit_error[pair]:
                 self._two_qubit_error[pair] = best
 
+        # Coupling as a graph, for pricing a pair that is not coupled.
+        self._neighbours: dict[int, set[int]] = {}
+        for q_a, q_b in self._coupling_map or []:
+            self._neighbours.setdefault(q_a, set()).add(q_b)
+            self._neighbours.setdefault(q_b, set()).add(q_a)
+        self._hops_from: dict[int, dict[int, int]] = {}
+        recorded = sorted(self._two_qubit_error.values())
+        self._typical_two_qubit_error = (
+            recorded[len(recorded) // 2] if recorded else _DEFAULT_GATE_ERROR
+        )
+
     # ── BasePass interface ───────────────────────────────────────────
 
     @property
@@ -576,8 +587,41 @@ class CalibrationMapper(TransformationPass):
         return score
 
     def _get_two_qubit_error(self, phys_a: int, phys_b: int) -> float:
-        """Best 2Q gate error between phys_a and phys_b in either direction."""
-        return self._two_qubit_error.get(frozenset((phys_a, phys_b)), _DEFAULT_GATE_ERROR)
+        """Error of a two-qubit gate between phys_a and phys_b.
+
+        A coupled pair has its recorded rate, the better of the two directions, or
+        ``_DEFAULT_GATE_ERROR`` when none is recorded. A pair that is not coupled cannot run
+        the gate at all: it is priced as the swaps that bring the two together plus the gate,
+        each at the device's typical rate, and as certain failure when no path joins them.
+        """
+        recorded = self._two_qubit_error.get(frozenset((phys_a, phys_b)))
+        if recorded is not None:
+            return recorded
+        if not self._neighbours or phys_b in self._neighbours.get(phys_a, ()):
+            return _DEFAULT_GATE_ERROR
+        hops = self._hops(phys_a).get(phys_b)
+        if hops is None:
+            return 1.0
+        two_qubit_gates = 3 * (hops - 1) + 1
+        return float(1.0 - (1.0 - self._typical_two_qubit_error) ** two_qubit_gates)
+
+    def _hops(self, source: int) -> dict[int, int]:
+        """Coupling-graph distance from *source* to every qubit it can reach."""
+        cached = self._hops_from.get(source)
+        if cached is not None:
+            return cached
+        dist = {source: 0}
+        frontier = [source]
+        while frontier:
+            nxt: list[int] = []
+            for q in frontier:
+                for nb in self._neighbours.get(q, ()):
+                    if nb not in dist:
+                        dist[nb] = dist[q] + 1
+                        nxt.append(nb)
+            frontier = nxt
+        self._hops_from[source] = dist
+        return dist
 
     # ── layout scoring ───────────────────────────────────────────────
 

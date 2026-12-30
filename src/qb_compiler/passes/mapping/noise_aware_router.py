@@ -114,6 +114,49 @@ def _lowest_cost_path(
     return [node_to_qubit[nid] for nid in best_path]
 
 
+def _expand_multi_qubit_gates(circuit: QBCircuit) -> QBCircuit:
+    """*circuit* with every gate on three or more qubits written in ``cx`` and one-qubit gates.
+
+    A router moves two qubits next to each other. A gate on three qubits has
+    no single edge to sit on, so it is opened into two-qubit gates first and
+    each of those is routed. Raises ``ValueError`` for a gate with no known
+    decomposition, because passing it through unrouted would put it on
+    qubits that are not coupled.
+    """
+    if not any(isinstance(op, QBGate) and op.num_qubits > 2 for op in circuit.iter_ops()):
+        return circuit
+
+    from qb_compiler.passes.transformation.native_basis import _through_qiskit
+
+    expanded = QBCircuit(n_qubits=circuit.n_qubits, n_clbits=circuit.n_clbits, name=circuit.name)
+    for op in circuit.iter_ops():
+        if isinstance(op, QBBarrier):
+            expanded.add_barrier(op.qubits)
+        elif isinstance(op, QBMeasure):
+            expanded.add_measurement(op.qubit, op.clbit)
+        elif isinstance(op, QBGate) and op.num_qubits > 2:
+            parts = _through_qiskit(
+                op.name, op.num_qubits, tuple(op.params), ("cx", "rz", "sx", "x")
+            )
+            if parts is None:
+                raise ValueError(
+                    f"Cannot route gate {op.name!r} on {op.num_qubits} qubits: it has no known "
+                    "decomposition into two-qubit gates. Decompose it before routing."
+                )
+            for name, positions, params in parts:
+                expanded.add_gate(
+                    QBGate(
+                        name=name,
+                        qubits=tuple(op.qubits[i] for i in positions),
+                        params=params,
+                        condition=op.condition,
+                    )
+                )
+        elif isinstance(op, QBGate):
+            expanded.add_gate(op)
+    return expanded
+
+
 def _trim_register(routed: QBCircuit, min_qubits: int) -> QBCircuit:
     """Narrow *routed* to the qubits it uses, but never below *min_qubits*.
 
@@ -189,7 +232,12 @@ class NoiseAwareRouter(TransformationPass):
         return "noise_aware_router"
 
     def transform(self, circuit: QBCircuit, context: dict) -> PassResult:
-        """Route *circuit* and return the routed version."""
+        """Route *circuit* and return the routed version.
+
+        A gate on three or more qubits is opened into ``cx`` and one-qubit
+        gates first, and those are routed.
+        """
+        circuit = _expand_multi_qubit_gates(circuit)
         # Route on a register that covers the whole device: a path may pass
         # through device qubits the circuit does not use.
         n_register = max(circuit.n_qubits, max(self._qubit_to_node, default=-1) + 1)
@@ -278,17 +326,8 @@ class NoiseAwareRouter(TransformationPass):
                                 condition=op.condition,
                             )
                         )
-                else:
-                    # 3+ qubit gates: pass through with remapped qubits.
-                    new_qubits = tuple(log_to_phys[q] for q in op.qubits)
-                    routed.add_gate(
-                        QBGate(
-                            name=op.name,
-                            qubits=new_qubits,
-                            params=op.params,
-                            condition=op.condition,
-                        )
-                    )
+                else:  # pragma: no cover - expanded above
+                    raise ValueError(f"Cannot route gate {op.name!r} on {op.num_qubits} qubits")
 
         # Keep the input width unless a route used a qubit beyond it.
         routed = _trim_register(routed, circuit.n_qubits)

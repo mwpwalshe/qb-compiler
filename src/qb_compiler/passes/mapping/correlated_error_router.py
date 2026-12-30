@@ -20,7 +20,11 @@ import rustworkx as rx
 from qb_compiler.ir.circuit import QBCircuit
 from qb_compiler.ir.operations import QBBarrier, QBGate, QBMeasure
 from qb_compiler.passes.base import PassResult, TransformationPass
-from qb_compiler.passes.mapping.noise_aware_router import _lowest_cost_path, _trim_register
+from qb_compiler.passes.mapping.noise_aware_router import (
+    _expand_multi_qubit_gates,
+    _lowest_cost_path,
+    _trim_register,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -88,6 +92,10 @@ class CorrelatedErrorRouter(TransformationPass):
         return "correlated_error_router"
 
     def transform(self, circuit: QBCircuit, context: dict) -> PassResult:
+        # A gate on three or more qubits is opened into cx and one-qubit gates
+        # first, and those are routed.
+        circuit = _expand_multi_qubit_gates(circuit)
+
         # Route on a register that covers the whole device: a path may pass
         # through device qubits the circuit does not use.
         n_register = max(circuit.n_qubits, max(self._qubit_to_node, default=-1) + 1)
@@ -161,16 +169,8 @@ class CorrelatedErrorRouter(TransformationPass):
                                 condition=op.condition,
                             )
                         )
-                else:
-                    new_qubits = tuple(log_to_phys[q] for q in op.qubits)
-                    routed.add_gate(
-                        QBGate(
-                            name=op.name,
-                            qubits=new_qubits,
-                            params=op.params,
-                            condition=op.condition,
-                        )
-                    )
+                else:  # pragma: no cover - expanded above
+                    raise ValueError(f"Cannot route gate {op.name!r} on {op.num_qubits} qubits")
 
         # Keep the input width unless a route used a qubit beyond it.
         routed = _trim_register(routed, circuit.n_qubits)

@@ -260,6 +260,34 @@ FIXED
                      cancellation logic with both faults. it now calls the
                      fixed pass. passmanager() has a separate open fault in
                      how it sets the layout, not fixed here.
+- three-qubit routing  NoiseAwareRouter and CorrelatedErrorRouter passed a
+                     gate on three or more qubits through with its qubits
+                     renamed and not brought together, so a ccx could land
+                     on qubits with no coupling. such a gate is now opened
+                     into cx and one-qubit gates first, and those are
+                     routed. a gate with no known decomposition raises
+                     ValueError.
+- three-qubit layout TopologyMapper and the ML layout predictor read only
+                     the first two operands of a gate on three qubits. they
+                     now count every pair, as the calibration mapper does.
+- uncoupled pairs    score_layout priced a gate between two qubits that are
+                     not coupled at the 2% default, the same as a good
+                     edge. it is now priced as the swaps that bring them
+                     together plus the gate, and as certain failure when no
+                     path joins them.
+- swap cost          the fidelity estimate charged a swap as one two-qubit
+                     gate. swap is charged as three, and iswap, cp, crz, rzz
+                     and the like as two.
+- fingerprint        calibration_fingerprint changed on every call for a
+                     provider over a snapshot with no timestamp, because
+                     the provider stands in the time of the call. it now
+                     uses the snapshot's own value and is stable.
+- silent layout failure  when the calibration layout failed, compile wrote
+                     a log line and returned an unplaced circuit. it now
+                     also raises a UserWarning, and raises
+                     InvalidCircuitError when the calibration it was given
+                     covers fewer qubits than the circuit.
+
 CHANGED
 - ionq, iqm, quantinuum through Qiskit  passmanager(name), qb_transpile and
                      QBPassManager raised Qiskit's own ValueError about

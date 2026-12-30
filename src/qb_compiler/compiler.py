@@ -339,8 +339,28 @@ class QBCircuit:
 # Fidelity estimate helpers
 # ═══════════════════════════════════════════════════════════════════════
 
-# Two-qubit gates in the standard decomposition of gates on three qubits.
+# Two-qubit gates in the standard decomposition of a gate. A gate on two qubits
+# that is not listed costs one.
 _TWO_QUBIT_EQUIVALENTS: dict[str, int] = {
+    "swap": 3,
+    "iswap": 2,
+    "dcx": 2,
+    "ch": 2,
+    "cp": 2,
+    "cu1": 2,
+    "cphase": 2,
+    "crx": 2,
+    "cry": 2,
+    "crz": 2,
+    "csx": 2,
+    "cs": 2,
+    "csdg": 2,
+    "cu": 2,
+    "cu3": 2,
+    "rxx": 2,
+    "ryy": 2,
+    "rzz": 2,
+    "rzx": 2,
     "ccx": 6,
     "toffoli": 6,
     "ccz": 6,
@@ -354,13 +374,21 @@ _DEFAULT_ROUTED_1Q_ERROR = 0.001
 
 
 def _two_qubit_equivalents(name: str, n_qubits: int) -> int:
-    """Two-qubit gates a gate on three or more qubits costs once decomposed.
+    """Two-qubit gates a gate on two or more qubits costs once decomposed.
 
     Known gates use the count of their standard decomposition. Anything else is charged
     ``n_qubits - 1``, the fewest two-qubit gates that can connect that many qubits, so the
     estimate for an unknown gate is a floor and never cheaper than a single two-qubit gate.
     """
     return _TWO_QUBIT_EQUIVALENTS.get(name.lower(), max(n_qubits - 1, 1))
+
+
+def _two_qubit_fidelity(name: str, error: float) -> float:
+    """Fidelity factor of one gate on two qubits whose pair has error rate *error*.
+
+    A swap is three two-qubit gates on the device, not one, and is charged as three.
+    """
+    return float((1.0 - error) ** _two_qubit_equivalents(name, 2))
 
 
 def _multi_qubit_fidelity(
@@ -978,7 +1006,19 @@ def _run_calibration_pipeline(
         metadata["initial_layout"] = context.get("initial_layout", {})
         metadata["ml_layout_predictor"] = layout_predictor is not None
     except Exception as e:
+        if "only covers" in str(e):
+            # The calibration describes fewer qubits than the circuit uses.
+            # There is no placement to fall back to.
+            raise InvalidCircuitError(str(e)) from e
+        import warnings
+
         logger.warning("CalibrationMapper failed, skipping: %s", e)
+        warnings.warn(
+            f"Calibration-aware layout failed and was skipped, so the circuit was not placed "
+            f"on physical qubits: {e}",
+            UserWarning,
+            stacklevel=2,
+        )
         metadata["calibration_mapper_error"] = str(e)
 
     # Convert back
@@ -1125,8 +1165,22 @@ class QBCompiler:
                     self.calibration_properties,
                     qiskit_target=self.qiskit_target,
                 )
+            except InvalidCircuitError:
+                raise
             except Exception as e:
+                if "only covers" in str(e):
+                    # The calibration describes fewer qubits than the circuit
+                    # uses. There is no placement to fall back to.
+                    raise InvalidCircuitError(str(e)) from e
+                import warnings
+
                 logger.warning("Calibration pipeline failed, continuing without: %s", e)
+                warnings.warn(
+                    "Calibration-aware layout failed and was skipped, so the circuit was "
+                    f"not placed on physical qubits: {e}",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         # Phase 2: Run gate optimization passes
         compiled, pass_log = pm.run(working, cfg)
@@ -1333,7 +1387,7 @@ class QBCompiler:
                 if inst.operation.name == "measure":
                     fidelity *= 1.0 - spec.median_readout_error
                 elif len(inst.qubits) == 2:
-                    fidelity *= 1.0 - spec.median_cx_error
+                    fidelity *= _two_qubit_fidelity(inst.operation.name, spec.median_cx_error)
                 elif len(inst.qubits) > 2:
                     fidelity *= _multi_qubit_fidelity(
                         inst.operation.name,
@@ -1367,7 +1421,7 @@ class QBCompiler:
                 q0 = tc.find_bit(inst.qubits[0]).index
                 q1 = tc.find_bit(inst.qubits[1]).index
                 err = gate_map.get(frozenset({q0, q1}), 0.01)
-                fidelity *= 1.0 - err
+                fidelity *= _two_qubit_fidelity(inst.operation.name, err)
             elif len(inst.qubits) > 2:
                 fidelity *= _multi_qubit_fidelity(
                     inst.operation.name,
@@ -1460,7 +1514,8 @@ class QBCompiler:
                     fidelity *= 1.0 - err
                 continue
             if op.is_two_qubit:
-                err = self._cx_error(op.qubits, spec)
+                fidelity *= _two_qubit_fidelity(op.name, self._cx_error(op.qubits, spec))
+                continue
             elif len(op.qubits) > 2:
                 # Charged as the two-qubit gates it decomposes into.
                 fidelity *= _multi_qubit_fidelity(
@@ -1526,7 +1581,7 @@ class QBCompiler:
                 continue
 
             if len(op.qubits) == 2:
-                fidelity *= 1.0 - pair_error(op.qubits[0], op.qubits[1])
+                fidelity *= _two_qubit_fidelity(op.name, pair_error(op.qubits[0], op.qubits[1]))
             elif len(op.qubits) > 2:
                 # Charged as the two-qubit gates it decomposes into, on every pair of operands.
                 fidelity *= _multi_qubit_fidelity(op.name, op.qubits, pair_error)

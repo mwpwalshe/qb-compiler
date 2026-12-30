@@ -194,6 +194,15 @@ def calibration_fingerprint(source: Any) -> str | None:
     """
     backend = getattr(source, "backend_name", None) or getattr(source, "backend", None)
     ts = getattr(source, "timestamp", None)
+    # A provider's own timestamp is always a datetime. When the snapshot it
+    # wraps has none, or one that is not a date, that datetime is a stand-in
+    # (the time of the call, for an empty one), and a fingerprint built on it
+    # would differ on every call. The snapshot's own value is used instead.
+    props = getattr(source, "backend_properties", None)
+    if props is not None:
+        raw = getattr(props, "timestamp", None)
+        if _as_datetime(raw) is None:
+            ts = "" if raw is None else str(raw)
     if backend is not None and ts is not None:
         payload = f"{backend}@{ts.isoformat() if hasattr(ts, 'isoformat') else ts}"
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
